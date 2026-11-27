@@ -64,7 +64,7 @@ impl<'a> LlamaBatch<'a> {
     ///
     /// # Panics
     ///
-    /// - [`seq_ids.len()`] does not fit into a [`u32`]
+    /// - `seq_ids.len()` does not fit into a [`u32`]
     ///
     /// # Errors
     ///

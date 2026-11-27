@@ -173,6 +173,28 @@ impl LlamaModel {
         unsafe { llama_cpp_sys_2::llama_model_n_embd(self.model.as_ptr()) }
     }
 
+    /// The DFlash draft head that the model loader detected.
+    ///
+    /// Returns [`DflashVariant::None`] for models that are not DFlash draft models, and
+    /// [`DflashVariant::Unknown`] for a value from a newer llama.cpp that this crate does
+    /// not know.
+    #[must_use]
+    pub fn dflash_variant(&self) -> DflashVariant {
+        DflashVariant::from(unsafe {
+            llama_cpp_sys_2::llama_model_dflash_variant(self.model.as_ptr())
+        })
+    }
+
+    /// For a DFlash2 draft model: the number of candidate tokens the selector head keeps per
+    /// block position from its logits.
+    ///
+    /// Returns 0 when the model has no selector head, which includes every model that is not
+    /// a DFlash2 draft model.
+    #[must_use]
+    pub fn dflash_selector_top_k(&self) -> i32 {
+        unsafe { llama_cpp_sys_2::llama_model_dflash_selector_top_k(self.model.as_ptr()) }
+    }
+
     /// The model's *output* embedding width (`n_embd_out`). This is the width
     /// llama.cpp actually extracts embeddings at — `n_embd` and `n_embd_out`
     /// diverge when `{arch}.embedding_length_out` is present (deepstack models
@@ -632,11 +654,93 @@ impl Drop for LlamaModel {
     }
 }
 
+/// The head on the block of a DFlash draft model, as detected by the model loader.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum DflashVariant {
+    /// Not a DFlash draft model.
+    None,
+    /// The original DFlash head.
+    Dflash,
+    /// The DFlash2 head, which has a selector (see [`LlamaModel::dflash_selector_top_k`]).
+    Dflash2,
+    /// The DSpark head.
+    Dspark,
+    /// The LiliCorr head.
+    Lilicorr,
+    /// A value from a llama.cpp version that this crate does not know.
+    Unknown(i32),
+}
+
+impl From<llama_cpp_sys_2::llama_dflash_variant> for DflashVariant {
+    #[allow(clippy::useless_conversion)]
+    fn from(raw: llama_cpp_sys_2::llama_dflash_variant) -> Self {
+        match raw {
+            llama_cpp_sys_2::LLAMA_DFLASH_VARIANT_NONE => Self::None,
+            llama_cpp_sys_2::LLAMA_DFLASH_VARIANT_DFLASH => Self::Dflash,
+            llama_cpp_sys_2::LLAMA_DFLASH_VARIANT_DFLASH2 => Self::Dflash2,
+            llama_cpp_sys_2::LLAMA_DFLASH_VARIANT_DSPARK => Self::Dspark,
+            llama_cpp_sys_2::LLAMA_DFLASH_VARIANT_LILICORR => Self::Lilicorr,
+            other => Self::Unknown(i32::from(other)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::DflashVariant;
     use crate::context::params::LlamaContextParams;
     use crate::gguf::GgufContext;
     use crate::test_env;
+
+    #[test]
+    fn dflash_variant_known_values() {
+        use llama_cpp_sys_2 as sys;
+        assert_eq!(
+            DflashVariant::from(sys::LLAMA_DFLASH_VARIANT_NONE),
+            DflashVariant::None
+        );
+        assert_eq!(
+            DflashVariant::from(sys::LLAMA_DFLASH_VARIANT_DFLASH),
+            DflashVariant::Dflash
+        );
+        assert_eq!(
+            DflashVariant::from(sys::LLAMA_DFLASH_VARIANT_DFLASH2),
+            DflashVariant::Dflash2
+        );
+        assert_eq!(
+            DflashVariant::from(sys::LLAMA_DFLASH_VARIANT_DSPARK),
+            DflashVariant::Dspark
+        );
+        assert_eq!(
+            DflashVariant::from(sys::LLAMA_DFLASH_VARIANT_LILICORR),
+            DflashVariant::Lilicorr
+        );
+    }
+
+    /// "Unrecognised upstream value"
+    #[test]
+    fn dflash_variant_unknown_value() {
+        assert_eq!(
+            DflashVariant::from(42 as llama_cpp_sys_2::llama_dflash_variant),
+            DflashVariant::Unknown(42)
+        );
+    }
+
+    /// "Ordinary model"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn dflash_variant_ordinary_model() {
+        let model = test_env::load_model(&test_env::model_path());
+        assert_eq!(model.dflash_variant(), DflashVariant::None);
+    }
+
+    /// "Model without selector head"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn dflash_selector_top_k_without_selector_head() {
+        let model = test_env::load_model(&test_env::model_path());
+        assert_eq!(model.dflash_selector_top_k(), 0);
+    }
 
     /// "Load, create context, drop"
     #[test]

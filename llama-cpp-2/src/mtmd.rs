@@ -629,6 +629,38 @@ impl MtmdBitmap {
         }
         Ok(())
     }
+
+    /// Attach a transcript to the bitmap.
+    ///
+    /// Speaker-cloning models use the transcript of a reference audio clip. Setting a
+    /// transcript replaces the previous one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `transcript` contains a NUL byte. The bitmap, including any
+    /// transcript set earlier, is unchanged in that case.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use llama_cpp_2::mtmd::MtmdBitmap;
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut reference = MtmdBitmap::from_audio_data(&[0.0; 1600])?;
+    /// reference.set_transcript("hello world")?;
+    /// assert!(reference.set_transcript("bad\0text").is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_transcript(&mut self, transcript: &str) -> Result<(), std::ffi::NulError> {
+        let transcript = CString::new(transcript)?;
+        unsafe {
+            llama_cpp_sys_2::mtmd_bitmap_set_transcript(
+                self.bitmap.as_mut_ptr(),
+                transcript.as_ptr(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Drop for MtmdBitmap {
@@ -1043,4 +1075,696 @@ pub enum MtmdEvalError {
     /// Evaluation operation failed
     #[error("Eval failed with code: {0}")]
     EvalFailure(i32),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Standalone helpers: resampler, media metadata, audio-generation introspection
+// ---------------------------------------------------------------------------------------------
+
+/// Errors from [`MtmdResampler`].
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtmdResampleError {
+    /// A sample rate was zero or negative, or llama.cpp refused the pair of rates.
+    #[error("invalid sample rates: {rate_in} Hz -> {rate_out} Hz")]
+    InvalidRate {
+        /// The requested input rate.
+        rate_in: i32,
+        /// The requested output rate.
+        rate_out: i32,
+    },
+    /// llama.cpp reported an error while resampling.
+    #[error("resampling failed with code {0}")]
+    ProcessFailed(i64),
+}
+
+/// A streaming resampler for mono 32-bit float PCM audio.
+///
+/// The resampler keeps state between calls, so a stream can be fed in chunks. When the input
+/// and output rates are equal the samples pass through unchanged.
+///
+/// An output slice is only valid until the next call on the same resampler, and while the input
+/// slice is alive (in passthrough mode the output *is* the input). Both limits are enforced by
+/// the borrow checker:
+///
+/// ```compile_fail,E0499
+/// # use llama_cpp_2::mtmd::MtmdResampler;
+/// let mut resampler = MtmdResampler::new(48_000, 16_000).unwrap();
+/// let input = [0.0_f32; 480];
+/// let first = resampler.process(&input).unwrap();
+/// let _second = resampler.process(&input).unwrap();
+/// println!("{}", first.len());
+/// ```
+#[derive(Debug)]
+pub struct MtmdResampler {
+    resampler: Ptr<llama_cpp_sys_2::mtmd_helper_resampler>,
+}
+
+// SAFETY: the resampler is not tied to a thread, but it has internal state that is updated by
+// every call, so it must not be used from two threads at once (not `Sync`).
+unsafe impl Send for MtmdResampler {}
+
+impl MtmdResampler {
+    /// Creates a resampler from `rate_in` Hz to `rate_out` Hz.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MtmdResampleError::InvalidRate`] if a rate is zero or negative.
+    pub fn new(rate_in: i32, rate_out: i32) -> Result<Self, MtmdResampleError> {
+        let invalid = MtmdResampleError::InvalidRate { rate_in, rate_out };
+        if rate_in <= 0 || rate_out <= 0 {
+            return Err(invalid);
+        }
+        let raw = unsafe { llama_cpp_sys_2::mtmd_helper_resampler_init(rate_in, rate_out) };
+        let resampler = Ptr::new(raw).ok_or(invalid)?;
+        Ok(Self { resampler })
+    }
+
+    /// Resamples a chunk of mono samples.
+    ///
+    /// Returns the output samples for this chunk, which can be empty (for example for empty
+    /// input, or while the filter is filling up).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MtmdResampleError::ProcessFailed`] if llama.cpp reports an error.
+    pub fn process<'s>(&'s mut self, input: &'s [f32]) -> Result<&'s [f32], MtmdResampleError> {
+        let mut out: *const f32 = std::ptr::null();
+        let n = unsafe {
+            llama_cpp_sys_2::mtmd_helper_resampler_process(
+                self.resampler.as_mut_ptr(),
+                input.as_ptr(),
+                input.len(),
+                &raw mut out,
+            )
+        };
+        if n < 0 {
+            return Err(MtmdResampleError::ProcessFailed(n));
+        }
+        if n == 0 || out.is_null() {
+            return Ok(&[]);
+        }
+        let len = usize::try_from(n).map_err(|_| MtmdResampleError::ProcessFailed(n))?;
+        // SAFETY: llama.cpp reports `len` valid samples at `out`, which stay valid until the next
+        // call on this resampler or, in passthrough mode, for as long as `input` lives. Both
+        // are covered by the lifetime `'s`.
+        Ok(unsafe { slice::from_raw_parts(out, len) })
+    }
+}
+
+impl Drop for MtmdResampler {
+    fn drop(&mut self) {
+        unsafe { llama_cpp_sys_2::mtmd_helper_resampler_free(self.resampler.as_mut_ptr()) }
+    }
+}
+
+/// The kind of media found by [`mtmd_media_meta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtmdMediaType {
+    /// An image.
+    Image,
+    /// An audio clip.
+    Audio,
+    /// A video.
+    Video,
+    /// A type that this crate does not know.
+    Unknown,
+}
+
+impl From<llama_cpp_sys_2::mtmd_helper_media_type> for MtmdMediaType {
+    fn from(raw: llama_cpp_sys_2::mtmd_helper_media_type) -> Self {
+        match raw {
+            llama_cpp_sys_2::MTMD_HELPER_MEDIA_TYPE_IMAGE => Self::Image,
+            llama_cpp_sys_2::MTMD_HELPER_MEDIA_TYPE_AUDIO => Self::Audio,
+            llama_cpp_sys_2::MTMD_HELPER_MEDIA_TYPE_VIDEO => Self::Video,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Metadata of a media buffer, read from its headers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MtmdMediaMeta {
+    /// What kind of media the buffer holds.
+    pub media_type: MtmdMediaType,
+    /// Width in pixels, for images and videos (frame size). 0 otherwise.
+    pub width: u32,
+    /// Height in pixels, for images and videos (frame size). 0 otherwise.
+    pub height: u32,
+    /// Sample rate of the source in Hz, for audio. 0 otherwise.
+    pub sample_rate: u32,
+    /// Duration in seconds for audio and video, `None` when unknown or not applicable.
+    pub duration: Option<f32>,
+    /// Number of frames for video, `None` when unknown or not applicable.
+    pub n_frames: Option<u32>,
+}
+
+/// Errors from [`mtmd_media_meta`].
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtmdMediaMetaError {
+    /// The bytes are not a supported image, audio or video format.
+    #[error("unrecognized media format")]
+    UnrecognizedFormat,
+    /// llama.cpp returned an unexpected error code.
+    #[error("reading media metadata failed with code {0}")]
+    Failed(i32),
+}
+
+/// Reads the metadata of an in-memory media file.
+///
+/// Only the headers are read and nothing is decoded. Video metadata needs `ffprobe`.
+///
+/// # Errors
+///
+/// Returns [`MtmdMediaMetaError::UnrecognizedFormat`] if the bytes are not a supported format.
+///
+/// # Examples
+///
+/// ```
+/// # use llama_cpp_2::mtmd::{mtmd_media_meta, MtmdMediaMetaError};
+/// assert_eq!(
+///     mtmd_media_meta(&[0xAB; 64]),
+///     Err(MtmdMediaMetaError::UnrecognizedFormat)
+/// );
+/// ```
+pub fn mtmd_media_meta(buf: &[u8]) -> Result<MtmdMediaMeta, MtmdMediaMetaError> {
+    let mut raw = llama_cpp_sys_2::mtmd_helper_media_meta {
+        type_: llama_cpp_sys_2::MTMD_HELPER_MEDIA_TYPE_UNKNOWN,
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        duration: -1.0,
+        n_frames: -1,
+    };
+    let status = unsafe {
+        llama_cpp_sys_2::mtmd_helper_get_media_meta(
+            buf.as_ptr(),
+            buf.len(),
+            llama_cpp_sys_2::mtmd_helper_init_opt_default(),
+            &raw mut raw,
+        )
+    };
+    match status {
+        0 => Ok(MtmdMediaMeta {
+            media_type: MtmdMediaType::from(raw.type_),
+            width: raw.width,
+            height: raw.height,
+            sample_rate: u32::try_from(raw.sample_rate).unwrap_or(0),
+            duration: (raw.duration >= 0.0).then_some(raw.duration),
+            n_frames: u32::try_from(raw.n_frames).ok(),
+        }),
+        1 => Err(MtmdMediaMetaError::UnrecognizedFormat),
+        other => Err(MtmdMediaMetaError::Failed(other)),
+    }
+}
+
+/// The audio-generation pipeline of a projector.
+///
+/// **Experimental:** it follows upstream's audio-generation API, which is experimental.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtmdGenAudioType {
+    /// The projector does not generate audio.
+    None,
+    /// Qwen3-TTS.
+    Qwen3Tts,
+    /// Pocket-TTS.
+    PocketTts,
+    /// Soprano.
+    Soprano,
+    /// LFM3 audio.
+    Lfm3a,
+    /// Chatterbox.
+    Chatterbox,
+    /// Drama3.
+    Drama3,
+    /// Zonos3.
+    Zonos3,
+    /// YuE2.
+    Yue2,
+    /// MiniMax Music3.
+    MinimaxMusic3,
+    /// Fish Audio S2.
+    FishS2,
+    /// Moshi.
+    Moshi,
+    /// Kokoro.
+    Kokoro,
+    /// Tiny-Voca.
+    TinyVoca,
+    /// VoxCPM2.
+    Voxcpm2,
+    /// A pipeline that this crate does not know.
+    Unknown(u32),
+}
+
+impl From<llama_cpp_sys_2::mtmd_gen_audio_type> for MtmdGenAudioType {
+    #[allow(clippy::unnecessary_cast, clippy::cast_possible_truncation)]
+    fn from(raw: llama_cpp_sys_2::mtmd_gen_audio_type) -> Self {
+        use llama_cpp_sys_2 as sys;
+        match raw {
+            sys::MTMD_GEN_AUDIO_TYPE_NONE => Self::None,
+            sys::MTMD_GEN_AUDIO_TYPE_QWEN3TTS => Self::Qwen3Tts,
+            sys::MTMD_GEN_AUDIO_TYPE_POCKETTTS => Self::PocketTts,
+            sys::MTMD_GEN_AUDIO_TYPE_SOPRANO => Self::Soprano,
+            sys::MTMD_GEN_AUDIO_TYPE_LFM3A => Self::Lfm3a,
+            sys::MTMD_GEN_AUDIO_TYPE_CHATTERBOX => Self::Chatterbox,
+            sys::MTMD_GEN_AUDIO_TYPE_DRAMA3 => Self::Drama3,
+            sys::MTMD_GEN_AUDIO_TYPE_ZONOS3 => Self::Zonos3,
+            sys::MTMD_GEN_AUDIO_TYPE_YUE2 => Self::Yue2,
+            sys::MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3 => Self::MinimaxMusic3,
+            sys::MTMD_GEN_AUDIO_TYPE_FISH_S2 => Self::FishS2,
+            sys::MTMD_GEN_AUDIO_TYPE_MOSHI => Self::Moshi,
+            sys::MTMD_GEN_AUDIO_TYPE_KOKORO => Self::Kokoro,
+            sys::MTMD_GEN_AUDIO_TYPE_TINY_VOCA => Self::TinyVoca,
+            sys::MTMD_GEN_AUDIO_TYPE_VOXCPM2 => Self::Voxcpm2,
+            other => Self::Unknown(other as u32),
+        }
+    }
+}
+
+/// What a projector reports about audio generation.
+///
+/// **Experimental:** see [`MtmdGenAudioType`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtmdGenAudioInfo {
+    /// The pipeline type, [`MtmdGenAudioType::None`] when audio generation is unsupported.
+    pub audio_type: MtmdGenAudioType,
+    /// Output sample rate in Hz.
+    pub sample_rate: u32,
+    /// Number of output channels (1 = mono, 2 = stereo).
+    pub n_channels: u32,
+    /// Name of the weight variant. `None` when upstream reports none or an empty name.
+    pub model_variant: Option<String>,
+    /// Number of predefined voices.
+    pub n_voices: u32,
+}
+
+/// Errors from the audio-generation helpers of [`MtmdContext`].
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum MtmdGenAudioError {
+    /// A string contained a NUL byte.
+    #[error("string contains a NUL byte: {0}")]
+    NulError(#[from] std::ffi::NulError),
+    /// The projector has no predefined voice with this name.
+    #[error("no predefined voice with that name")]
+    NotFound,
+    /// The pronunciation is longer than the largest buffer that is tried (1 MiB).
+    #[error("the pronunciation does not fit into a buffer of 1 MiB")]
+    BufferTooLarge,
+    /// The pronunciation is not valid UTF-8.
+    #[error("the pronunciation is not valid UTF-8")]
+    InvalidUtf8,
+    /// llama.cpp returned an unexpected error code.
+    #[error("letter-to-sound lookup failed with code {0}")]
+    Failed(i32),
+}
+
+/// First buffer size for the letter-to-sound lookup.
+const G2P_INITIAL_BUFFER: usize = 256;
+/// Largest buffer size for the letter-to-sound lookup.
+const G2P_MAX_BUFFER: usize = 1 << 20;
+
+/// Calls `call` with a buffer that grows (doubling from 256 bytes up to 1 MiB) for as long as
+/// it returns -1 ("buffer too small"). A return of 0 means "no pronunciation".
+///
+/// `call` gets the whole buffer, and returns the length it wrote (without the NUL).
+fn call_with_growing_buffer(
+    mut call: impl FnMut(&mut [u8]) -> i32,
+) -> Result<Option<String>, MtmdGenAudioError> {
+    let mut size = G2P_INITIAL_BUFFER;
+    loop {
+        let mut buf = vec![0_u8; size];
+        match call(&mut buf) {
+            -1 if size < G2P_MAX_BUFFER => size *= 2,
+            -1 => return Err(MtmdGenAudioError::BufferTooLarge),
+            0 => return Ok(None),
+            n if n > 0 => {
+                let len = usize::try_from(n).map_or(buf.len(), |n| n.min(buf.len()));
+                let text = &buf[..len];
+                let text = text.split(|&b| b == 0).next().unwrap_or(text);
+                return String::from_utf8(text.to_vec())
+                    .map(Some)
+                    .map_err(|_| MtmdGenAudioError::InvalidUtf8);
+            }
+            other => return Err(MtmdGenAudioError::Failed(other)),
+        }
+    }
+}
+
+impl MtmdContext {
+    /// The projector's audio-generation info.
+    ///
+    /// **Experimental:** it follows upstream's audio-generation API.
+    #[must_use]
+    pub fn gen_audio_info(&self) -> MtmdGenAudioInfo {
+        let raw = unsafe { llama_cpp_sys_2::mtmd_gen_audio_get_info(self.context.as_ptr()) };
+        let model_variant = (!raw.model_variant.is_null())
+            .then(|| {
+                unsafe { CStr::from_ptr(raw.model_variant) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| !name.is_empty());
+        MtmdGenAudioInfo {
+            audio_type: MtmdGenAudioType::from(raw.type_),
+            sample_rate: u32::try_from(raw.sample_rate).unwrap_or(0),
+            n_channels: u32::try_from(raw.n_channels).unwrap_or(0),
+            model_variant,
+            n_voices: u32::try_from(raw.n_voices).unwrap_or(0),
+        }
+    }
+
+    /// The name of the predefined voice at `idx`, where index 0 is the default voice.
+    ///
+    /// Returns `None` when `idx` is out of range.
+    ///
+    /// **Experimental:** it follows upstream's audio-generation API.
+    #[must_use]
+    pub fn gen_audio_voice_name(&self, idx: u32) -> Option<String> {
+        let idx = i32::try_from(idx).ok()?;
+        let ptr = unsafe { llama_cpp_sys_2::mtmd_gen_audio_voice_name(self.context.as_ptr(), idx) };
+        // SAFETY: the string is owned by the model; it is copied before returning.
+        (!ptr.is_null()).then(|| {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    /// Returns a predefined voice as a bitmap that can be used as a speaker reference.
+    ///
+    /// The name is matched case-insensitively.
+    ///
+    /// **Experimental:** it follows upstream's audio-generation API.
+    ///
+    /// # Errors
+    ///
+    /// - [`MtmdGenAudioError::NotFound`] if there is no voice with that name.
+    /// - [`MtmdGenAudioError::NulError`] if `name` contains a NUL byte.
+    pub fn gen_audio_voice(&self, name: &str) -> Result<MtmdBitmap, MtmdGenAudioError> {
+        let name = CString::new(name)?;
+        let bitmap = unsafe {
+            llama_cpp_sys_2::mtmd_gen_audio_get_voice(self.context.as_ptr(), name.as_ptr())
+        };
+        let bitmap = Ptr::new(bitmap).ok_or(MtmdGenAudioError::NotFound)?;
+        Ok(MtmdBitmap { bitmap })
+    }
+
+    /// The pronunciation of `word` from the projector's letter-to-sound model, as phonemes
+    /// separated by spaces.
+    ///
+    /// Returns `Ok(None)` when there is no pronunciation. Upstream reports "no letter-to-sound
+    /// model" and "no pronunciation for this word" in the same way, so the two cannot be told
+    /// apart. The result is never truncated, up to 1 MiB.
+    ///
+    /// **Experimental:** it follows upstream's audio-generation API.
+    ///
+    /// # Errors
+    ///
+    /// - [`MtmdGenAudioError::NulError`] if `word` contains a NUL byte.
+    /// - [`MtmdGenAudioError::BufferTooLarge`] if the pronunciation is longer than 1 MiB.
+    pub fn gen_audio_g2p(&self, word: &str) -> Result<Option<String>, MtmdGenAudioError> {
+        let word = CString::new(word)?;
+        call_with_growing_buffer(|buf| unsafe {
+            llama_cpp_sys_2::mtmd_gen_audio_g2p(
+                self.context.as_ptr(),
+                word.as_ptr(),
+                buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                buf.len(),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::params::LlamaModelParams;
+    use crate::model::LlamaModel;
+    use crate::test_env;
+
+    static_assertions::assert_impl_all!(MtmdResampler: Send);
+    static_assertions::assert_not_impl_any!(MtmdResampler: Sync);
+
+    /// "NUL in transcript"
+    #[test]
+    fn nul_in_transcript() {
+        let mut bitmap = MtmdBitmap::from_audio_data(&[0.0; 160]).unwrap();
+        bitmap.set_transcript("first").unwrap();
+        assert!(bitmap.set_transcript("bad\0text").is_err());
+        bitmap.set_transcript("second").unwrap();
+    }
+
+    /// "Invalid rate"
+    #[test]
+    fn invalid_rate() {
+        assert_eq!(
+            MtmdResampler::new(0, 16_000).unwrap_err(),
+            MtmdResampleError::InvalidRate {
+                rate_in: 0,
+                rate_out: 16_000
+            }
+        );
+        assert!(MtmdResampler::new(16_000, 0).is_err());
+        assert!(MtmdResampler::new(-1, 16_000).is_err());
+    }
+
+    /// "Passthrough"
+    #[test]
+    fn resampler_passthrough() {
+        let mut resampler = MtmdResampler::new(16_000, 16_000).unwrap();
+        let input: Vec<f32> = (0..1000_u16).map(|i| f32::from(i) / 1000.0).collect();
+        let output = resampler.process(&input).unwrap();
+        assert_eq!(output, input.as_slice());
+    }
+
+    /// "Downsampling stream"
+    #[test]
+    fn resampler_downsampling_stream() {
+        let mut resampler = MtmdResampler::new(48_000, 16_000).unwrap();
+        let input: Vec<f32> = (0..48_000_u32)
+            .map(|i| (i as f32 * 0.05).sin() * 0.5)
+            .collect();
+        let mut total = 0;
+        for chunk in input.chunks(4_800) {
+            total += resampler.process(chunk).unwrap().len();
+        }
+        assert!(
+            total.abs_diff(16_000) <= 64,
+            "got {total} output samples, expected about 16000"
+        );
+    }
+
+    /// "Empty input", in passthrough and in resampling mode
+    #[test]
+    fn resampler_empty_input() {
+        for (rate_in, rate_out) in [(16_000, 16_000), (48_000, 16_000)] {
+            let mut resampler = MtmdResampler::new(rate_in, rate_out).unwrap();
+            assert!(resampler.process(&[]).unwrap().is_empty());
+        }
+    }
+
+    /// A mono 16-bit PCM WAV file with `seconds` of silence.
+    fn wav(sample_rate: u32, seconds: u32) -> Vec<u8> {
+        let data_len = sample_rate * seconds * 2;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        out.extend_from_slice(&2_u16.to_le_bytes()); // block align
+        out.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(out.len() + data_len as usize, 0);
+        out
+    }
+
+    /// "WAV buffer"
+    #[test]
+    fn media_meta_wav_buffer() {
+        let meta = mtmd_media_meta(&wav(16_000, 2)).expect("wav is recognized");
+        assert_eq!(meta.media_type, MtmdMediaType::Audio);
+        assert_eq!(meta.sample_rate, 16_000);
+        let duration = meta.duration.expect("duration is known for wav");
+        assert!((duration - 2.0).abs() < 0.05, "duration {duration}");
+    }
+
+    /// "Unrecognised bytes"
+    #[test]
+    fn media_meta_unrecognised_bytes() {
+        assert_eq!(
+            mtmd_media_meta(&[0xAB; 64]),
+            Err(MtmdMediaMetaError::UnrecognizedFormat)
+        );
+    }
+
+    #[test]
+    fn gen_audio_type_conversions() {
+        use llama_cpp_sys_2 as sys;
+        let known = [
+            (sys::MTMD_GEN_AUDIO_TYPE_NONE, MtmdGenAudioType::None),
+            (
+                sys::MTMD_GEN_AUDIO_TYPE_QWEN3TTS,
+                MtmdGenAudioType::Qwen3Tts,
+            ),
+            (
+                sys::MTMD_GEN_AUDIO_TYPE_POCKETTTS,
+                MtmdGenAudioType::PocketTts,
+            ),
+            (sys::MTMD_GEN_AUDIO_TYPE_SOPRANO, MtmdGenAudioType::Soprano),
+            (sys::MTMD_GEN_AUDIO_TYPE_LFM3A, MtmdGenAudioType::Lfm3a),
+            (
+                sys::MTMD_GEN_AUDIO_TYPE_CHATTERBOX,
+                MtmdGenAudioType::Chatterbox,
+            ),
+            (sys::MTMD_GEN_AUDIO_TYPE_DRAMA3, MtmdGenAudioType::Drama3),
+            (sys::MTMD_GEN_AUDIO_TYPE_ZONOS3, MtmdGenAudioType::Zonos3),
+            (sys::MTMD_GEN_AUDIO_TYPE_YUE2, MtmdGenAudioType::Yue2),
+            (
+                sys::MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3,
+                MtmdGenAudioType::MinimaxMusic3,
+            ),
+            (sys::MTMD_GEN_AUDIO_TYPE_FISH_S2, MtmdGenAudioType::FishS2),
+            (sys::MTMD_GEN_AUDIO_TYPE_MOSHI, MtmdGenAudioType::Moshi),
+            (sys::MTMD_GEN_AUDIO_TYPE_KOKORO, MtmdGenAudioType::Kokoro),
+            (
+                sys::MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
+                MtmdGenAudioType::TinyVoca,
+            ),
+            (sys::MTMD_GEN_AUDIO_TYPE_VOXCPM2, MtmdGenAudioType::Voxcpm2),
+        ];
+        for (raw, expected) in known {
+            assert_eq!(MtmdGenAudioType::from(raw), expected);
+        }
+        assert_eq!(
+            MtmdGenAudioType::from(999 as sys::mtmd_gen_audio_type),
+            MtmdGenAudioType::Unknown(999)
+        );
+        assert_eq!(
+            MtmdMediaType::from(sys::MTMD_HELPER_MEDIA_TYPE_VIDEO),
+            MtmdMediaType::Video
+        );
+        assert_eq!(
+            MtmdMediaType::from(77 as sys::mtmd_helper_media_type),
+            MtmdMediaType::Unknown
+        );
+    }
+
+    /// "Long pronunciation": the call fails until the buffer exceeds 4 KiB.
+    #[test]
+    fn g2p_growth_loop_long_pronunciation() {
+        let expected = "ab ".repeat(1024); // 3 KiB
+        let mut calls = 0;
+        let result = call_with_growing_buffer(|buf| {
+            calls += 1;
+            if buf.len() <= 4096 {
+                return -1;
+            }
+            buf[..expected.len()].copy_from_slice(expected.as_bytes());
+            i32::try_from(expected.len()).unwrap()
+        });
+        assert_eq!(result, Ok(Some(expected)));
+        // 256, 512, 1024, 2048, 4096 fail, 8192 succeeds
+        assert_eq!(calls, 6);
+    }
+
+    #[test]
+    fn g2p_growth_loop_zero_is_none() {
+        assert_eq!(call_with_growing_buffer(|_| 0), Ok(None));
+    }
+
+    #[test]
+    fn g2p_growth_loop_gives_up_at_the_cap() {
+        let mut largest = 0;
+        let result = call_with_growing_buffer(|buf| {
+            largest = largest.max(buf.len());
+            -1
+        });
+        assert_eq!(result, Err(MtmdGenAudioError::BufferTooLarge));
+        assert_eq!(largest, 1 << 20);
+    }
+
+    #[test]
+    fn g2p_growth_loop_reports_other_errors() {
+        assert_eq!(
+            call_with_growing_buffer(|_| -5),
+            Err(MtmdGenAudioError::Failed(-5))
+        );
+    }
+
+    fn vision_context() -> (LlamaModel, MtmdContext) {
+        let model = LlamaModel::load_from_file(
+            test_env::backend(),
+            test_env::vision_model_path(),
+            &LlamaModelParams::default(),
+        )
+        .expect("load vision model");
+        let mmproj = test_env::mmproj_path();
+        let ctx = MtmdContext::init_from_file(
+            mmproj.to_str().expect("utf8 path"),
+            &model,
+            &MtmdContextParams::default(),
+        )
+        .expect("init mtmd");
+        (model, ctx)
+    }
+
+    /// "Set transcript" followed by tokenization
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn set_transcript_then_tokenize() {
+        let (_model, ctx) = vision_context();
+        let mut bitmap = MtmdBitmap::from_image_data(64, 64, &[128; 64 * 64 * 3]).unwrap();
+        bitmap.set_transcript("hello world").unwrap();
+        let text = MtmdInputText {
+            text: format!("Look: {}", mtmd_default_marker()),
+            add_special: true,
+            parse_special: true,
+        };
+        let chunks = ctx.tokenize(text, &[&bitmap]).expect("tokenize");
+        assert!(!chunks.is_empty());
+    }
+
+    /// "Vision-only projector"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn gen_audio_vision_only_projector() {
+        let (_model, ctx) = vision_context();
+        let info = ctx.gen_audio_info();
+        assert_eq!(info.audio_type, MtmdGenAudioType::None);
+        assert_eq!(info.n_voices, 0);
+        assert_eq!(info.model_variant, None);
+    }
+
+    /// "Index out of range"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn gen_audio_voice_name_out_of_range() {
+        let (_model, ctx) = vision_context();
+        let n_voices = ctx.gen_audio_info().n_voices;
+        assert_eq!(ctx.gen_audio_voice_name(n_voices), None);
+    }
+
+    /// "Unknown voice name"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn gen_audio_unknown_voice_name() {
+        let (_model, ctx) = vision_context();
+        assert!(matches!(
+            ctx.gen_audio_voice("does-not-exist"),
+            Err(MtmdGenAudioError::NotFound)
+        ));
+    }
+
+    /// "No letter-to-sound model"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn gen_audio_g2p_without_model() {
+        let (_model, ctx) = vision_context();
+        assert_eq!(ctx.gen_audio_g2p("hello"), Ok(None));
+    }
 }
