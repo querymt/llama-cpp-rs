@@ -62,16 +62,24 @@ mod tests {
     #[test]
     fn cxx_stdlib_link_directive_is_not_duplicated() {
         let out_dir = env!("OUT_DIR");
-        let output_path = std::path::Path::new(out_dir)
+        let build_dir = std::path::Path::new(out_dir)
             .parent()
-            .expect("OUT_DIR should have a parent build directory")
-            .join("output");
-        let output = std::fs::read_to_string(&output_path).unwrap_or_else(|err| {
-            panic!(
-                "failed to read build script output {}: {err}",
-                output_path.display()
-            );
-        });
+            .expect("OUT_DIR should have a parent build directory");
+        // Older cargo writes the build script output to `<dir>/output`; newer
+        // versions write it to `<dir>/run/stdout` instead.
+        let candidates = [
+            build_dir.join("output"),
+            build_dir.join("run").join("stdout"),
+        ];
+        let output = candidates
+            .iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_else(|| {
+                panic!(
+                    "failed to read build script output from any of {:?}",
+                    candidates
+                );
+            });
         let cxx_link_count = output
             .lines()
             .filter(|line| *line == "cargo:rustc-link-lib=c++")
