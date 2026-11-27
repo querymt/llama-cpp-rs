@@ -159,25 +159,7 @@ impl LlamaContext<'_> {
         path_session: impl AsRef<Path>,
         tokens: &[LlamaToken],
     ) -> Result<(), SaveSessionError> {
-        let path = path_session.as_ref();
-        let path = path
-            .to_str()
-            .ok_or_else(|| SaveSessionError::PathToStrError(path.to_path_buf()))?;
-
-        let cstr = CString::new(path)?;
-
-        if unsafe {
-            llama_cpp_sys_2::llama_save_session_file(
-                self.synchronizable_ptr(),
-                cstr.as_ptr(),
-                tokens.as_ptr().cast::<llama_cpp_sys_2::llama_token>(),
-                tokens.len(),
-            )
-        } {
-            Ok(())
-        } else {
-            Err(SaveSessionError::FailedToSave)
-        }
+        self.state_save_file(path_session, tokens)
     }
     /// Load a session file into the current context.
     ///
@@ -197,39 +179,7 @@ impl LlamaContext<'_> {
         path_session: impl AsRef<Path>,
         max_tokens: usize,
     ) -> Result<Vec<LlamaToken>, LoadSessionError> {
-        let path = path_session.as_ref();
-        let path = path
-            .to_str()
-            .ok_or(LoadSessionError::PathToStrError(path.to_path_buf()))?;
-
-        let cstr = CString::new(path)?;
-        let mut tokens: Vec<LlamaToken> = Vec::with_capacity(max_tokens);
-        let mut n_out = 0;
-
-        // SAFETY: cast is valid as LlamaToken is repr(transparent)
-        let tokens_out = tokens.as_mut_ptr().cast::<llama_cpp_sys_2::llama_token>();
-
-        let load_session_success = unsafe {
-            llama_cpp_sys_2::llama_load_session_file(
-                self.context.as_mut_ptr(),
-                cstr.as_ptr(),
-                tokens_out,
-                max_tokens,
-                &mut n_out,
-            )
-        };
-        if load_session_success {
-            if n_out > max_tokens {
-                return Err(LoadSessionError::InsufficientMaxLength { n_out, max_tokens });
-            }
-            // SAFETY: we checked that n_out <= max_tokens and llama.cpp promises that n_out tokens will be written
-            unsafe {
-                tokens.set_len(n_out);
-            }
-            Ok(tokens)
-        } else {
-            Err(LoadSessionError::FailedToLoad)
-        }
+        self.state_load_file(path_session, max_tokens)
     }
 
     /// Save the full state to a file.
@@ -447,7 +397,7 @@ impl LlamaContext<'_> {
     /// and `kv_cache`) - will often be smaller after compacting tokens
     #[must_use]
     pub fn get_state_size(&self) -> usize {
-        unsafe { llama_cpp_sys_2::llama_get_state_size(self.synchronizable_ptr()) }
+        unsafe { llama_cpp_sys_2::llama_state_get_size(self.synchronizable_ptr()) }
     }
 
     /// Copies the state to the specified destination address.
@@ -456,19 +406,32 @@ impl LlamaContext<'_> {
     ///
     /// # Safety
     ///
-    /// Destination needs to have allocated enough memory.
+    /// `dest` must point to a writable buffer of at least [`get_state_size`](Self::get_state_size)
+    /// bytes.
     pub unsafe fn copy_state_data(&self, dest: *mut u8) -> usize {
-        unsafe { llama_cpp_sys_2::llama_copy_state_data(self.synchronizable_ptr(), dest) }
+        // The caller guarantees the buffer size, so the bound is not re-queried (which
+        // would serialize the whole state a second time).
+        unsafe {
+            llama_cpp_sys_2::llama_state_get_data(self.synchronizable_ptr(), dest, usize::MAX)
+        }
     }
 
-    /// Set the state reading from the specified address
-    /// Returns the number of bytes read
+    /// Set the state reading from the specified buffer.
+    ///
+    /// Returns the number of bytes read, or 0 on failure (for example when `src` is truncated).
     ///
     /// # Safety
     ///
-    /// help wanted: not entirely sure what the safety requirements are here.
+    /// `src` must contain state previously produced by [`copy_state_data`](Self::copy_state_data)
+    /// for a compatible context.
     pub unsafe fn set_state_data(&mut self, src: &[u8]) -> usize {
-        unsafe { llama_cpp_sys_2::llama_set_state_data(self.context.as_mut_ptr(), src.as_ptr()) }
+        unsafe {
+            llama_cpp_sys_2::llama_state_set_data(
+                self.context.as_mut_ptr(),
+                src.as_ptr(),
+                src.len(),
+            )
+        }
     }
 
     /// Get the size of the state for a single sequence with optional flags.
@@ -691,5 +654,175 @@ impl Debug for SeqState {
             .field("byte_len", &self.bytes.len())
             .field("flags", &self.flags)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::context::params::LlamaContextParams;
+    use crate::context::LlamaContext;
+    use crate::llama_batch::LlamaBatch;
+    use crate::model::LlamaModel;
+    use crate::test_env;
+    use crate::token::LlamaToken;
+
+    const PROMPT: &str = "The quick brown fox jumps over the lazy dog.";
+
+    fn context(model: &LlamaModel) -> LlamaContext<'_> {
+        model
+            .new_context(
+                test_env::backend(),
+                LlamaContextParams::default().with_n_ctx(std::num::NonZeroU32::new(256)),
+            )
+            .expect("context")
+    }
+
+    fn prompt_tokens(model: &LlamaModel) -> Vec<LlamaToken> {
+        model.vocab().tokenize(PROMPT.as_bytes(), true, false)
+    }
+
+    /// Decode `tokens` at positions `start..` on sequence 0, with logits on the last token.
+    fn decode_tokens(ctx: &mut LlamaContext<'_>, tokens: &[LlamaToken], start: i32) {
+        let mut batch = LlamaBatch::new(tokens.len().max(1), 1);
+        for (i, token) in tokens.iter().enumerate() {
+            let pos = start + i32::try_from(i).unwrap();
+            batch
+                .add(*token, pos, &[0], i + 1 == tokens.len())
+                .expect("batch add");
+        }
+        ctx.decode(&mut batch).expect("decode");
+    }
+
+    fn argmax(logits: &[f32]) -> LlamaToken {
+        let (idx, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        LlamaToken::new(i32::try_from(idx).unwrap())
+    }
+
+    /// Decode one more token on `ctx` at position `pos` and return the resulting logits.
+    fn next_logits(ctx: &mut LlamaContext<'_>, token: LlamaToken, pos: i32) -> Vec<f32> {
+        decode_tokens(ctx, &[token], pos);
+        ctx.get_logits_ith(0).to_vec()
+    }
+
+    struct Setup {
+        model: LlamaModel,
+        tokens: Vec<LlamaToken>,
+    }
+
+    fn setup() -> Setup {
+        let model = test_env::load_model(&test_env::model_path());
+        let tokens = prompt_tokens(&model);
+        Setup { model, tokens }
+    }
+
+    /// Decode the prompt on a fresh context; returns the context and the argmax next token.
+    fn primed<'a>(s: &'a Setup) -> (LlamaContext<'a>, LlamaToken) {
+        let mut ctx = context(&s.model);
+        decode_tokens(&mut ctx, &s.tokens, 0);
+        let next = argmax(ctx.get_logits_ith(i32::try_from(s.tokens.len() - 1).unwrap_or(0)));
+        (ctx, next)
+    }
+
+    fn tmp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("llama-cpp-2-{}-{name}.bin", std::process::id()))
+    }
+
+    /// "Round-trip through session file"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    #[allow(deprecated)]
+    fn round_trip_through_session_file() {
+        let s = setup();
+        let (mut a, next) = primed(&s);
+        let path = tmp_path("roundtrip");
+        a.save_session_file(&path, &s.tokens).expect("save");
+
+        let mut b = context(&s.model);
+        let loaded = b.load_session_file(&path, 256).expect("load");
+        assert_eq!(loaded, s.tokens);
+
+        let pos = i32::try_from(s.tokens.len()).unwrap();
+        let la = next_logits(&mut a, next, pos);
+        let lb = next_logits(&mut b, next, pos);
+        assert_eq!(la, lb);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// "Interchangeable with state_*_file"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    #[allow(deprecated)]
+    fn session_file_interchangeable_with_state_files() {
+        let s = setup();
+        let (a, _) = primed(&s);
+        let path = tmp_path("interchange");
+        a.save_session_file(&path, &s.tokens).expect("save");
+        let mut b = context(&s.model);
+        let loaded = b.state_load_file(&path, 256).expect("state_load_file");
+        assert_eq!(loaded, s.tokens);
+
+        // and the reverse direction
+        a.state_save_file(&path, &s.tokens)
+            .expect("state_save_file");
+        let mut c = context(&s.model);
+        let loaded = c.load_session_file(&path, 256).expect("load_session_file");
+        assert_eq!(loaded, s.tokens);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// "Size bounds copied bytes"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn size_bounds_copied_bytes() {
+        let s = setup();
+        let (ctx, _) = primed(&s);
+        let size = ctx.get_state_size();
+        let mut buf = vec![0u8; size];
+        let copied = unsafe { ctx.copy_state_data(buf.as_mut_ptr()) };
+        assert!(copied > 0);
+        assert!(copied <= size);
+    }
+
+    /// "In-memory round trip"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn in_memory_round_trip() {
+        let s = setup();
+        let (mut a, next) = primed(&s);
+        let mut buf = vec![0u8; a.get_state_size()];
+        let copied = unsafe { a.copy_state_data(buf.as_mut_ptr()) };
+        buf.truncate(copied);
+
+        let mut b = context(&s.model);
+        let read = unsafe { b.set_state_data(&buf) };
+        assert_eq!(read, copied);
+
+        let pos = i32::try_from(s.tokens.len()).unwrap();
+        assert_eq!(
+            next_logits(&mut a, next, pos),
+            next_logits(&mut b, next, pos)
+        );
+    }
+
+    /// "Truncated buffer does not overread"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn truncated_buffer_does_not_overread() {
+        let s = setup();
+        let (a, _) = primed(&s);
+        let mut buf = vec![0u8; a.get_state_size()];
+        let copied = unsafe { a.copy_state_data(buf.as_mut_ptr()) };
+        assert!(copied > 1);
+
+        // Place the truncated state at the very end of its own allocation so that an
+        // over-read would run off the buffer (caught by the allocator / sanitizers).
+        let truncated: Box<[u8]> = buf[..copied / 2].to_vec().into_boxed_slice();
+        let mut b = context(&s.model);
+        let read = unsafe { b.set_state_data(&truncated) };
+        assert_eq!(read, 0);
     }
 }

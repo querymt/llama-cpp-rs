@@ -320,3 +320,31 @@ impl Default for LlamaContextParams {
         Self { context_params }
     }
 }
+
+/// `with_defrag_thold` was removed together with the upstream `defrag_thold` field.
+///
+/// ```compile_fail,E0599
+/// # use llama_cpp_2::context::params::LlamaContextParams;
+/// let _ = LlamaContextParams::default().with_defrag_thold(0.1);
+/// ```
+#[cfg(doctest)]
+mod removed_defrag_thold {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Unwrapped field keeps upstream default": every field of the wrapper default
+    /// equals the upstream default, including fields without a Rust accessor.
+    #[test]
+    fn default_matches_upstream_defaults() {
+        let upstream = unsafe { llama_cpp_sys_2::llama_context_default_params() };
+        let wrapped = LlamaContextParams::default();
+        // `llama_context_params` derives `PartialEq` over every field.
+        assert_eq!(wrapped.context_params, upstream);
+        assert_eq!(
+            wrapped.context_params.moe_cache_cpu_share,
+            upstream.moe_cache_cpu_share
+        );
+    }
+}

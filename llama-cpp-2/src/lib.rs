@@ -38,6 +38,8 @@ mod ptr;
 pub mod sampling;
 #[cfg(feature = "common")]
 pub mod speculative;
+#[cfg(test)]
+pub(crate) mod test_env;
 pub mod timing;
 pub mod token;
 pub mod token_type;

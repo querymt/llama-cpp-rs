@@ -135,16 +135,20 @@ extern "C" int llama_rs_fit_params(
     uint32_t n_ctx_min,
     const void * extra,
     enum ggml_log_level log_level) {
-    return static_cast<int>(common_fit_params(
-        path_model,
-        mparams,
-        cparams,
-        tensor_split,
-        tensor_buft_overrides,
-        margins,
-        n_ctx_min,
-        static_cast<const common_fit_extra_model *>(extra),
-        log_level));
+    try {
+        return static_cast<int>(common_fit_params(
+            std::vector<std::string>{path_model ? path_model : ""},
+            mparams,
+            cparams,
+            tensor_split,
+            tensor_buft_overrides,
+            margins,
+            n_ctx_min,
+            static_cast<const common_fit_extra_model *>(extra),
+            log_level));
+    } catch (...) {
+        return static_cast<int>(COMMON_PARAMS_FIT_STATUS_ERROR);
+    }
 }
 
 extern "C" void llama_rs_memory_breakdown_print(const struct llama_context * ctx) {

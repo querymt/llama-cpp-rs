@@ -545,7 +545,11 @@ fn main() {
             "OFF"
         },
     );
-    config.define("LLAMA_CURL", "OFF");
+    // Optional upstream components we never build. `LLAMA_SUBPROCESS` defaults
+    // to ON on some platforms, so force all three off explicitly.
+    config.define("LLAMA_SUBPROCESS", "OFF");
+    config.define("LLAMA_BUILD_UI", "OFF");
+    config.define("LLAMA_CONNECT", "OFF");
 
     if matches!(target_os, TargetOs::Windows(WindowsVariant::Msvc)) {
         config.cxxflag("/EHsc");
