@@ -153,8 +153,52 @@ pub enum StateSeqError {
     },
 }
 
+/// Why a batch was rejected before it was submitted to llama.cpp.
+///
+/// A rejected batch never reaches the context, so the context's memory is unchanged.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidBatchReason {
+    /// The batch holds more tokens than the context's `n_batch`.
+    #[error("batch has {n_tokens} tokens but the context's n_batch is {n_batch}")]
+    TooManyTokens {
+        /// Number of tokens in the batch.
+        n_tokens: usize,
+        /// The context's maximum batch size.
+        n_batch: u32,
+    },
+    /// The token at `index` is outside the vocabulary (`[0, n_vocab)`).
+    #[error("token at index {index} is outside the vocabulary")]
+    InvalidToken {
+        /// Index of the token in the batch.
+        index: usize,
+    },
+    /// The token at `index` has a sequence id that the context does not accept
+    /// (it must be below the context's `n_seq_max`).
+    #[error("token at index {index} has invalid sequence id {seq_id}")]
+    InvalidSeqId {
+        /// Index of the token in the batch.
+        index: usize,
+        /// The offending sequence id.
+        seq_id: llama_cpp_sys_2::llama_seq_id,
+    },
+    /// The token at `index` was added with an empty list of sequence ids.
+    #[error("token at index {index} has no sequence id")]
+    NoSequence {
+        /// Index of the token in the batch.
+        index: usize,
+    },
+    /// llama.cpp refused the entry at `index` for another reason.
+    #[error("llama.cpp rejected the batch entry at index {index}")]
+    Rejected {
+        /// Index of the token in the batch.
+        index: usize,
+    },
+}
+
 /// Failed to decode a batch.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum DecodeError {
     /// No kv cache slot was available.
     #[error("Decode Error 1: NoKvCacheSlot")]
@@ -162,13 +206,17 @@ pub enum DecodeError {
     /// The number of tokens in the batch was 0.
     #[error("Decode Error -1: n_tokens == 0")]
     NTokensZero,
+    /// The batch was rejected before it was submitted; the context is unchanged.
+    #[error("Decode Error: invalid batch: {0}")]
+    InvalidBatch(InvalidBatchReason),
     /// An unknown error occurred.
     #[error("Decode Error {0}: unknown")]
     Unknown(c_int),
 }
 
-/// Failed to decode a batch.
+/// Failed to encode a batch.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum EncodeError {
     /// No kv cache slot was available.
     #[error("Encode Error 1: NoKvCacheSlot")]
@@ -176,9 +224,79 @@ pub enum EncodeError {
     /// The number of tokens in the batch was 0.
     #[error("Encode Error -1: n_tokens == 0")]
     NTokensZero,
+    /// The batch was rejected before it was submitted; the context is unchanged.
+    #[error("Encode Error: invalid batch: {0}")]
+    InvalidBatch(InvalidBatchReason),
     /// An unknown error occurred.
     #[error("Encode Error {0}: unknown")]
     Unknown(c_int),
+}
+
+/// Matching on [`DecodeError`] needs a wildcard arm, because the enum is `#[non_exhaustive]`:
+///
+/// ```compile_fail,E0004
+/// use llama_cpp_2::DecodeError;
+///
+/// fn describe(e: DecodeError) -> &'static str {
+///     match e {
+///         DecodeError::NoKvCacheSlot => "no slot",
+///         DecodeError::NTokensZero => "empty",
+///         DecodeError::InvalidBatch(_) => "invalid",
+///         DecodeError::Unknown(_) => "unknown",
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+mod non_exhaustive_decode_error {}
+
+#[cfg(test)]
+mod invalid_batch_tests {
+    use super::{DecodeError, EncodeError, InvalidBatchReason};
+
+    #[test]
+    fn reason_display_text() {
+        assert_eq!(
+            InvalidBatchReason::TooManyTokens {
+                n_tokens: 600,
+                n_batch: 512
+            }
+            .to_string(),
+            "batch has 600 tokens but the context's n_batch is 512"
+        );
+        assert_eq!(
+            InvalidBatchReason::InvalidToken { index: 3 }.to_string(),
+            "token at index 3 is outside the vocabulary"
+        );
+        assert_eq!(
+            InvalidBatchReason::InvalidSeqId {
+                index: 2,
+                seq_id: 9
+            }
+            .to_string(),
+            "token at index 2 has invalid sequence id 9"
+        );
+        assert_eq!(
+            InvalidBatchReason::NoSequence { index: 0 }.to_string(),
+            "token at index 0 has no sequence id"
+        );
+        assert_eq!(
+            InvalidBatchReason::Rejected { index: 1 }.to_string(),
+            "llama.cpp rejected the batch entry at index 1"
+        );
+    }
+
+    #[test]
+    fn errors_wrap_reason_in_display() {
+        let reason = InvalidBatchReason::NoSequence { index: 0 };
+        assert_eq!(
+            DecodeError::InvalidBatch(reason).to_string(),
+            "Decode Error: invalid batch: token at index 0 has no sequence id"
+        );
+        assert_eq!(
+            EncodeError::InvalidBatch(reason).to_string(),
+            "Encode Error: invalid batch: token at index 0 has no sequence id"
+        );
+    }
 }
 
 /// Fetching embeddings failed.

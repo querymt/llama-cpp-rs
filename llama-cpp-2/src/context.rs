@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::num::NonZeroI32;
+use std::ptr::NonNull;
 use std::slice;
 
 use crate::llama_batch::LlamaBatch;
@@ -15,8 +16,8 @@ use crate::token::data::LlamaTokenData;
 use crate::token::data_array::LlamaTokenDataArray;
 use crate::token::LlamaToken;
 use crate::{
-    DecodeError, EmbeddingsError, EmbeddingsSeqError, EncodeError, LlamaLoraAdapterRemoveError,
-    LlamaLoraAdapterSetError,
+    DecodeError, EmbeddingsError, EmbeddingsSeqError, EncodeError, InvalidBatchReason,
+    LlamaLoraAdapterRemoveError, LlamaLoraAdapterSetError,
 };
 
 pub mod kv_cache;
@@ -35,6 +36,46 @@ pub struct LlamaContext<'a> {
     /// Some data in the context acts as-if behind a `Cell`, such as
     /// `t_start_us` and `n_eval`.
     data: PhantomData<Cell<()>>,
+    /// Native batch reused by every `decode` / `encode` call. Created lazily on the first
+    /// call, and freed in `Drop` before the context itself (the batch refers to the context's
+    /// memory).
+    batch_ext: Option<NonNull<llama_cpp_sys_2::llama_batch_ext>>,
+    /// How many native batches this context created (tests only).
+    #[cfg(test)]
+    batch_ext_creations: usize,
+}
+
+/// Which processing entry point a batch is submitted to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessKind {
+    Decode,
+    Encode,
+}
+
+/// Why [`LlamaContext::submit`] failed.
+enum SubmitFailure {
+    /// Rejected on the Rust side or while filling the native batch; llama.cpp did not run.
+    Invalid(InvalidBatchReason),
+    /// `llama_process` returned a non-zero code.
+    Code(NonZeroI32),
+}
+
+impl From<SubmitFailure> for DecodeError {
+    fn from(failure: SubmitFailure) -> Self {
+        match failure {
+            SubmitFailure::Invalid(reason) => DecodeError::InvalidBatch(reason),
+            SubmitFailure::Code(code) => DecodeError::from(code),
+        }
+    }
+}
+
+impl From<SubmitFailure> for EncodeError {
+    fn from(failure: SubmitFailure) -> Self {
+        match failure {
+            SubmitFailure::Invalid(reason) => EncodeError::InvalidBatch(reason),
+            SubmitFailure::Code(code) => EncodeError::from(code),
+        }
+    }
 }
 
 // SAFETY: The context itself isn't inherently bound to any particular thread.
@@ -58,6 +99,9 @@ impl<'model> LlamaContext<'model> {
             _backend_samplers: Vec::new(),
             model: PhantomData,
             data: PhantomData,
+            batch_ext: None,
+            #[cfg(test)]
+            batch_ext_creations: 0,
         }
     }
 
@@ -70,6 +114,9 @@ impl<'model> LlamaContext<'model> {
             _backend_samplers: backend_samplers,
             model: PhantomData,
             data: PhantomData,
+            batch_ext: None,
+            #[cfg(test)]
+            batch_ext_creations: 0,
         }
     }
 
@@ -96,42 +143,150 @@ impl<'model> LlamaContext<'model> {
         unsafe { llama_cpp_sys_2::llama_n_ctx(self.context.as_ptr()) }
     }
 
+    /// Returns the context's reusable native batch, creating it on first use.
+    fn native_batch(&mut self) -> Option<NonNull<llama_cpp_sys_2::llama_batch_ext>> {
+        if self.batch_ext.is_none() {
+            let raw = unsafe { llama_cpp_sys_2::llama_batch_ext_init(self.context.as_mut_ptr()) };
+            self.batch_ext = NonNull::new(raw);
+            #[cfg(test)]
+            if self.batch_ext.is_some() {
+                self.batch_ext_creations += 1;
+            }
+        }
+        self.batch_ext
+    }
+
+    /// Copies `batch` into the context's native batch and processes it.
+    ///
+    /// The batch is never modified. Every rejection that is detected before `llama_process`
+    /// leaves the context's memory untouched.
+    fn submit(&mut self, batch: &LlamaBatch<'_>, kind: ProcessKind) -> Result<(), SubmitFailure> {
+        use llama_cpp_sys_2 as sys;
+
+        let n_tokens = batch.tokens().len();
+        let n_batch = self.n_batch();
+        if n_tokens > usize::try_from(n_batch).unwrap_or(usize::MAX) {
+            return Err(SubmitFailure::Invalid(InvalidBatchReason::TooManyTokens {
+                n_tokens,
+                n_batch,
+            }));
+        }
+
+        // Resolved on every submit, and never stored: continues from the current end of
+        // sequence 0, or 0 when the context has no memory.
+        let next_pos = if batch.has_implicit_pos() {
+            let mem = unsafe { sys::llama_get_memory(self.context.as_ptr()) };
+            if mem.is_null() {
+                0
+            } else {
+                unsafe { sys::llama_memory_seq_pos_max(mem, 0) }.saturating_add(1)
+            }
+        } else {
+            0
+        };
+
+        // Allocation of the native batch failed. There is no code for this upstream, so
+        // report it as an unknown error.
+        let Some(ext) = self.native_batch() else {
+            return Err(SubmitFailure::Code(NonZeroI32::MIN));
+        };
+        let ext = ext.as_ptr();
+        unsafe { sys::llama_batch_ext_clear(ext) };
+
+        let entries = batch
+            .tokens()
+            .iter()
+            .zip(batch.seq_ids_per_token())
+            .zip(batch.outputs())
+            .enumerate();
+        for (index, ((&token, seq_ids), &output)) in entries {
+            let Some((&first, rest)) = seq_ids.split_first() else {
+                return Err(SubmitFailure::Invalid(InvalidBatchReason::NoSequence {
+                    index,
+                }));
+            };
+
+            let idx = unsafe { sys::llama_batch_ext_add_token(ext, first, token) };
+            if idx < 0 {
+                let reason = match idx {
+                    -2 => InvalidBatchReason::InvalidToken { index },
+                    -3 => InvalidBatchReason::InvalidSeqId {
+                        index,
+                        seq_id: first,
+                    },
+                    _ => InvalidBatchReason::Rejected { index },
+                };
+                return Err(SubmitFailure::Invalid(reason));
+            }
+
+            for &seq_id in rest {
+                if !unsafe { sys::llama_batch_ext_add_seq(ext, idx, seq_id) } {
+                    return Err(SubmitFailure::Invalid(InvalidBatchReason::InvalidSeqId {
+                        index,
+                        seq_id,
+                    }));
+                }
+            }
+
+            let pos = if batch.has_implicit_pos() {
+                next_pos.saturating_add(i32::try_from(index).unwrap_or(i32::MAX))
+            } else {
+                batch.positions()[index]
+            };
+            // Token entries only read the first position.
+            let positions: [sys::llama_pos; 4] = [pos, 0, 0, 0];
+            if !unsafe { sys::llama_batch_ext_set_pos(ext, idx, positions.as_ptr()) }
+                || !unsafe { sys::llama_batch_ext_set_output_logits(ext, idx, output) }
+            {
+                return Err(SubmitFailure::Invalid(InvalidBatchReason::Rejected {
+                    index,
+                }));
+            }
+        }
+
+        let process_type = match kind {
+            ProcessKind::Decode => sys::LLAMA_PROCESS_TYPE_DECODE,
+            ProcessKind::Encode => sys::LLAMA_PROCESS_TYPE_ENCODE,
+        };
+        let result = unsafe { sys::llama_process(self.context.as_mut_ptr(), process_type, ext) };
+        match NonZeroI32::new(result) {
+            None => Ok(()),
+            Some(code) => Err(SubmitFailure::Code(code)),
+        }
+    }
+
     /// Decodes the batch.
+    ///
+    /// The batch is copied into a native batch owned by the context and is **not modified**,
+    /// whether the call succeeds or fails. For batches made with
+    /// [`LlamaBatch::get_one`], positions are resolved from the context's memory (the end of
+    /// sequence 0) on every call, so decoding the same `get_one` batch twice places its tokens
+    /// at consecutive positions.
     ///
     /// # Errors
     ///
-    /// - `DecodeError` if the decoding failed.
-    ///
-    /// # Panics
-    ///
-    /// - the returned [`std::ffi::c_int`] from llama-cpp does not fit into a i32 (this should never happen on most systems)
+    /// - [`DecodeError::InvalidBatch`] if the batch is rejected before submission (too many
+    ///   tokens for `n_batch`, a token outside the vocabulary, an invalid sequence id, or a token
+    ///   without a sequence). The context's memory is unchanged in that case.
+    /// - Other `DecodeError`s if the decoding failed.
     pub fn decode(&mut self, batch: &mut LlamaBatch) -> Result<(), DecodeError> {
-        let result =
-            unsafe { llama_cpp_sys_2::llama_decode(self.context.as_mut_ptr(), batch.llama_batch) };
-
-        match NonZeroI32::new(result) {
-            None => Ok(()),
-            Some(error) => Err(DecodeError::from(error)),
-        }
+        self.submit(batch, ProcessKind::Decode)
+            .map_err(DecodeError::from)
     }
 
     /// Encodes the batch.
     ///
+    /// Like [`decode`](Self::decode), the batch is **not modified**, and `get_one` positions
+    /// follow the context's current memory (or start at 0 when the context has none).
+    ///
     /// # Errors
     ///
-    /// - `EncodeError` if the decoding failed.
-    ///
-    /// # Panics
-    ///
-    /// - the returned [`std::ffi::c_int`] from llama-cpp does not fit into a i32 (this should never happen on most systems)
+    /// - [`EncodeError::InvalidBatch`] if the batch is rejected before submission, see
+    ///   [`decode`](Self::decode).
+    /// - Other `EncodeError`s if the encoding failed.
     pub fn encode(&mut self, batch: &mut LlamaBatch) -> Result<(), EncodeError> {
-        let result =
-            unsafe { llama_cpp_sys_2::llama_encode(self.context.as_mut_ptr(), batch.llama_batch) };
-
-        match NonZeroI32::new(result) {
-            None => Ok(()),
-            Some(error) => Err(EncodeError::from(error)),
-        }
+        self.submit(batch, ProcessKind::Encode)
+            .map_err(EncodeError::from)
     }
 
     /// Get a mutable pointer to `llama_context` for the cases where the
@@ -448,6 +603,10 @@ impl<'model> LlamaContext<'model> {
 
 impl Drop for LlamaContext<'_> {
     fn drop(&mut self) {
+        // The native batch refers to the context's memory, so it must go first.
+        if let Some(batch) = self.batch_ext.take() {
+            unsafe { llama_cpp_sys_2::llama_batch_ext_free(batch.as_ptr()) }
+        }
         unsafe { llama_cpp_sys_2::llama_free(self.context.as_mut_ptr()) }
     }
 }
@@ -459,4 +618,341 @@ mod tests {
     static_assertions::assert_impl_all!(LlamaContext<'static>: Send);
     // This would be unsound, see `impl Send for LlamaContext`.
     static_assertions::assert_not_impl_any!(LlamaContext<'static>: Sync);
+
+    use crate::context::params::LlamaContextParams;
+    use crate::model::LlamaModel;
+    use crate::test_env;
+    use std::num::NonZeroU32;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn params(n_seq_max: u32, n_batch: u32) -> LlamaContextParams {
+        LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(512))
+            .with_n_seq_max(n_seq_max)
+            // A token that belongs to several sequences needs a unified KV cache.
+            .with_kv_unified(true)
+            .with_n_batch(n_batch)
+            .with_n_ubatch(n_batch.min(512))
+    }
+
+    fn ctx_with<'m>(model: &'m LlamaModel, n_seq_max: u32, n_batch: u32) -> LlamaContext<'m> {
+        model
+            .new_context(test_env::backend(), params(n_seq_max, n_batch))
+            .expect("context")
+    }
+
+    fn model() -> LlamaModel {
+        test_env::load_model(&test_env::model_path())
+    }
+
+    fn toks(model: &LlamaModel, n: usize) -> Vec<LlamaToken> {
+        let all = model.vocab().tokenize(
+            b"The quick brown fox jumps over the lazy dog again and again",
+            true,
+            false,
+        );
+        assert!(all.len() >= n, "test prompt too short");
+        all[..n].to_vec()
+    }
+
+    /// Everything observable about a batch, for before / after comparisons.
+    fn snapshot(batch: &LlamaBatch<'_>) -> (Vec<i32>, Vec<i32>, Vec<Vec<i32>>, Vec<bool>, i32) {
+        (
+            batch.tokens().to_vec(),
+            batch.positions().to_vec(),
+            batch.seq_ids_per_token().map(<[i32]>::to_vec).collect(),
+            batch.outputs().to_vec(),
+            batch.n_tokens(),
+        )
+    }
+
+    /// "Multi-sequence token decoded"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn multi_sequence_token_decoded() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 2, 64);
+        let t = toks(&model, 1);
+        let mut batch = LlamaBatch::new(4, 2);
+        batch.add(t[0], 0, &[0, 1], true).unwrap();
+        ctx.decode(&mut batch).unwrap();
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 0);
+        assert_eq!(ctx.kv_cache_seq_pos_max(1), 0);
+    }
+
+    /// "More sequence ids than n_seq_max" (the decode half)
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn more_sequence_ids_than_n_seq_max_decode() {
+        let model = model();
+        let t = toks(&model, 1);
+
+        // Created with n_seq_max = 1 but carrying three ids: `add` accepts, decode rejects.
+        let mut ctx = ctx_with(&model, 1, 64);
+        let mut batch = LlamaBatch::new(4, 1);
+        batch.add(t[0], 0, &[0, 1, 2], true).unwrap();
+        assert_eq!(
+            ctx.decode(&mut batch),
+            Err(DecodeError::InvalidBatch(
+                InvalidBatchReason::InvalidSeqId {
+                    index: 0,
+                    seq_id: 1
+                }
+            ))
+        );
+
+        // A context that accepts three sequences gets all three ids submitted.
+        let mut ctx = ctx_with(&model, 3, 64);
+        ctx.decode(&mut batch).unwrap();
+        for seq in 0..3 {
+            assert_eq!(ctx.kv_cache_seq_pos_max(seq), 0, "sequence {seq}");
+        }
+    }
+
+    /// "Output flag controls logits availability"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn output_flag_controls_logits() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 3);
+        let mut batch = LlamaBatch::new(4, 1);
+        batch.add_sequence(&t, 0, false).unwrap();
+        ctx.decode(&mut batch).unwrap();
+        let n_vocab = usize::try_from(model.n_vocab()).unwrap();
+        assert_eq!(ctx.get_logits_ith(2).len(), n_vocab);
+        for i in 0..2 {
+            let err = catch_unwind(AssertUnwindSafe(|| ctx.get_logits_ith(i).len()))
+                .expect_err("logits without output flag must panic");
+            let msg = err
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default();
+            assert!(msg.contains("invalid logit index"), "{msg}");
+        }
+    }
+
+    /// "Batch unchanged by decode", on success and on failure
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn batch_unchanged_by_decode() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 3);
+
+        let mut batch = LlamaBatch::new(8, 1);
+        batch.add_sequence(&t, 0, false).unwrap();
+        let before = snapshot(&batch);
+        ctx.decode(&mut batch).unwrap();
+        assert_eq!(snapshot(&batch), before);
+
+        let one = [t[0]];
+        let mut implicit = LlamaBatch::get_one(&one).unwrap();
+        let before = snapshot(&implicit);
+        ctx.decode(&mut implicit).unwrap();
+        assert_eq!(snapshot(&implicit), before);
+
+        let mut bad = LlamaBatch::new(8, 1);
+        bad.add(t[0], 0, &[], true).unwrap();
+        let before = snapshot(&bad);
+        assert!(ctx.decode(&mut bad).is_err());
+        assert_eq!(snapshot(&bad), before);
+    }
+
+    /// "Consecutive get_one decodes"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn consecutive_get_one_decodes() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 4);
+        let n_vocab = usize::try_from(model.n_vocab()).unwrap();
+
+        let first = &t[..3];
+        ctx.decode(&mut LlamaBatch::get_one(first).unwrap())
+            .unwrap();
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 2);
+        assert_eq!(ctx.get_logits_ith(2).len(), n_vocab);
+
+        let second = &t[3..];
+        ctx.decode(&mut LlamaBatch::get_one(second).unwrap())
+            .unwrap();
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 3);
+        assert_eq!(ctx.kv_cache_seq_pos_min(0), 0);
+        assert_eq!(ctx.get_logits_ith(0).len(), n_vocab);
+    }
+
+    /// "Same get_one batch decoded twice"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn same_get_one_batch_decoded_twice() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 1);
+        let mut batch = LlamaBatch::get_one(&t).unwrap();
+        ctx.decode(&mut batch).unwrap();
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 0);
+        ctx.decode(&mut batch).unwrap();
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 1);
+        assert_eq!(ctx.kv_cache_seq_pos_min(0), 0);
+    }
+
+    /// "Resubmitting after a KV-cache edit"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn resubmitting_after_kv_cache_edit() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 2);
+        let mut batch = LlamaBatch::get_one(&t).unwrap();
+        ctx.decode(&mut batch).unwrap();
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 1);
+        ctx.kv_cache_seq_rm(0, Some(1), None).unwrap();
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 0);
+        ctx.decode(&mut batch).unwrap();
+        // `a` and `b` now sit at positions 1 and 2.
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 2);
+    }
+
+    /// "Empty batch"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn empty_batch() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let mut batch = LlamaBatch::new(4, 1);
+        assert_eq!(ctx.decode(&mut batch), Err(DecodeError::NTokensZero));
+    }
+
+    /// "Batch larger than context batch size"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn batch_larger_than_context_batch_size() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 8);
+        assert_eq!(ctx.n_batch(), 8);
+        let t = toks(&model, 1);
+        let mut batch = LlamaBatch::new(16, 1);
+        for i in 0..9 {
+            batch.add(t[0], i, &[0], false).unwrap();
+        }
+        assert_eq!(
+            ctx.decode(&mut batch),
+            Err(DecodeError::InvalidBatch(
+                InvalidBatchReason::TooManyTokens {
+                    n_tokens: 9,
+                    n_batch: 8
+                }
+            ))
+        );
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), -1);
+    }
+
+    /// "Sequence id out of range"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn sequence_id_out_of_range() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 3);
+        let mut batch = LlamaBatch::new(4, 1);
+        batch.add(t[0], 0, &[0], false).unwrap();
+        batch.add(t[1], 1, &[0], false).unwrap();
+        batch.add(t[2], 2, &[5], true).unwrap();
+        assert_eq!(
+            ctx.decode(&mut batch),
+            Err(DecodeError::InvalidBatch(
+                InvalidBatchReason::InvalidSeqId {
+                    index: 2,
+                    seq_id: 5
+                }
+            ))
+        );
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), -1);
+    }
+
+    /// "Token id out of vocabulary"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn token_id_out_of_vocabulary() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let mut batch = LlamaBatch::new(4, 1);
+        batch
+            .add(LlamaToken::new(model.n_vocab()), 0, &[0], true)
+            .unwrap();
+        assert_eq!(
+            ctx.decode(&mut batch),
+            Err(DecodeError::InvalidBatch(
+                InvalidBatchReason::InvalidToken { index: 0 }
+            ))
+        );
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), -1);
+    }
+
+    /// "Token without a sequence"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn token_without_a_sequence() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 1);
+        let mut batch = LlamaBatch::new(4, 1);
+        batch.add(t[0], 0, &[], true).unwrap();
+        assert_eq!(
+            ctx.decode(&mut batch),
+            Err(DecodeError::InvalidBatch(InvalidBatchReason::NoSequence {
+                index: 0
+            }))
+        );
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), -1);
+    }
+
+    /// "Long generation loop": one native batch for the whole life of the context.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn long_generation_loop() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 1);
+        let mut batch = LlamaBatch::new(1, 1);
+        for i in 0..10_000 {
+            batch.clear();
+            batch.add(t[0], i % 128, &[0], true).unwrap();
+            ctx.decode(&mut batch).unwrap();
+            if i % 128 == 127 {
+                ctx.clear_kv_cache();
+            }
+        }
+        assert_eq!(ctx.batch_ext_creations, 1);
+        // The native batch is freed before the context (see `Drop`).
+        drop(ctx);
+    }
+
+    /// "Context without memory" and "Embedding model encode"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_EMBED_MODEL"]
+    fn embedding_model_encode() {
+        let model = test_env::load_model(&test_env::embed_model_path());
+        let mut ctx = model
+            .new_context(test_env::backend(), params(2, 64).with_embeddings(true))
+            .expect("embedding context");
+        let n_embd = usize::try_from(model.n_embd()).unwrap();
+
+        // two sequences, both with output
+        let a = model.vocab().tokenize(b"hello world", true, false);
+        let b = model.vocab().tokenize(b"good morning", true, false);
+        let mut batch = LlamaBatch::new(64, 2);
+        batch.add_sequence(&a, 0, false).unwrap();
+        batch.add_sequence(&b, 1, false).unwrap();
+        ctx.encode(&mut batch).expect("encode");
+        assert_eq!(ctx.embeddings_seq_ith(0).unwrap().len(), n_embd);
+        assert_eq!(ctx.embeddings_seq_ith(1).unwrap().len(), n_embd);
+
+        // a get_one batch on a context without memory starts at position 0
+        let mut one = LlamaBatch::get_one(&a).unwrap();
+        ctx.encode(&mut one).expect("encode get_one");
+        assert_eq!(ctx.embeddings_seq_ith(0).unwrap().len(), n_embd);
+    }
 }

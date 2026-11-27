@@ -77,7 +77,10 @@ llama_rs_status llama_rs_mtp_speculative_begin(
 
 llama_rs_status llama_rs_mtp_speculative_process(
     struct llama_rs_mtp_speculative * spec,
-    const struct llama_batch * batch);
+    const llama_token * tokens,
+    const llama_pos * pos,
+    const bool * output,
+    size_t n);
 
 llama_rs_status llama_rs_mtp_speculative_draft(
     struct llama_rs_mtp_speculative * spec,

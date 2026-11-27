@@ -167,20 +167,6 @@ struct llama_rs_mtp_speculative {
 
 static constexpr llama_seq_id LLAMA_RS_MTP_SEQ_ID = 0;
 
-static bool llama_rs_mtp_batch_compatible(const struct llama_batch & batch) {
-    if (batch.n_tokens <= 0 || !batch.token || batch.embd || !batch.pos || !batch.n_seq_id ||
-        !batch.seq_id) {
-        return false;
-    }
-    for (int32_t k = 0; k < batch.n_tokens; ++k) {
-        if (batch.n_seq_id[k] != 1 || !batch.seq_id[k] ||
-            batch.seq_id[k][0] != LLAMA_RS_MTP_SEQ_ID) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static void llama_rs_assign_tokens(
     std::vector<llama_token> & dst,
     const llama_token * tokens,
@@ -255,19 +241,18 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_begin(
 
 extern "C" llama_rs_status llama_rs_mtp_speculative_process(
     struct llama_rs_mtp_speculative * spec,
-    const struct llama_batch * batch) {
-    if (!spec || !spec->spec || !batch) {
-        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
-    }
-    if (!llama_rs_mtp_batch_compatible(*batch)) {
+    const llama_token * tokens,
+    const llama_pos * pos,
+    const bool * output,
+    size_t n) {
+    if (!spec || !spec->spec || !tokens || !pos || !output || n == 0) {
         return LLAMA_RS_STATUS_INVALID_ARGUMENT;
     }
 
     try {
         spec->batch.clear();
-        for (int32_t k = 0; k < batch->n_tokens; ++k) {
-            const bool output = batch->logits ? batch->logits[k] != 0 : k == batch->n_tokens - 1;
-            spec->batch.add(batch->token[k], batch->pos[k], LLAMA_RS_MTP_SEQ_ID, output);
+        for (size_t k = 0; k < n; ++k) {
+            spec->batch.add(tokens[k], pos[k], LLAMA_RS_MTP_SEQ_ID, output[k]);
         }
         return common_speculative_process(spec->spec, spec->batch)
             ? LLAMA_RS_STATUS_OK

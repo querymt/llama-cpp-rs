@@ -133,16 +133,24 @@ impl<'model> MtpSpeculative<'model> {
 
     /// Process a batch that was just decoded by the target context.
     ///
-    /// The batch must contain token input for sequence 0 only.
+    /// The batch must be non-empty, contain token input for sequence 0 only, and carry explicit
+    /// positions. Batches made with [`LlamaBatch::get_one`] have implicit positions and are
+    /// therefore rejected.
     ///
     /// # Errors
     ///
-    /// Returns an error if llama.cpp cannot update the MTP draft context.
+    /// Returns `Status(-1)` (invalid argument) for a batch that does not meet the rules above;
+    /// the drafter is left unchanged. Otherwise returns an error if llama.cpp cannot update the
+    /// MTP draft context.
     pub fn process(&mut self, batch: &LlamaBatch<'_>) -> Result<(), MtpSpeculativeError> {
+        validate_batch(batch)?;
         let status = unsafe {
             llama_cpp_sys_2::llama_rs_mtp_speculative_process(
                 self.raw.as_mut_ptr(),
-                std::ptr::from_ref(&batch.llama_batch),
+                batch.tokens().as_ptr(),
+                batch.positions().as_ptr(),
+                batch.outputs().as_ptr(),
+                batch.tokens().len(),
             )
         };
         status_to_result(status)
@@ -206,6 +214,20 @@ impl Drop for MtpSpeculative<'_> {
     }
 }
 
+/// Checks that a batch can be handed to the MTP drafter: it is non-empty, has explicit
+/// positions, and every token belongs to sequence 0 and nothing else.
+fn validate_batch(batch: &LlamaBatch<'_>) -> Result<(), MtpSpeculativeError> {
+    let invalid =
+        MtpSpeculativeError::Status(llama_cpp_sys_2::LLAMA_RS_STATUS_INVALID_ARGUMENT as i32);
+    if batch.tokens().is_empty() || batch.has_implicit_pos() {
+        return Err(invalid);
+    }
+    if batch.seq_ids_per_token().any(|seq_ids| seq_ids != [0]) {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
 fn tokens_to_raw(tokens: &[LlamaToken]) -> Vec<llama_cpp_sys_2::llama_token> {
     tokens.iter().map(|token| token.0).collect()
 }
@@ -225,4 +247,87 @@ mod tests {
     static_assertions::assert_impl_all!(MtpSpeculative<'static>: Send);
     // This would be unsound, see `impl Send for MtpSpeculative`.
     static_assertions::assert_not_impl_any!(MtpSpeculative<'static>: Sync);
+
+    fn invalid() -> MtpSpeculativeError {
+        MtpSpeculativeError::Status(llama_cpp_sys_2::LLAMA_RS_STATUS_INVALID_ARGUMENT as i32)
+    }
+
+    /// "Multi-sequence batch rejected"
+    #[test]
+    fn multi_sequence_batch_rejected() {
+        let mut batch = LlamaBatch::new(4, 2);
+        batch.add(LlamaToken::new(1), 0, &[0, 1], true).unwrap();
+        assert_eq!(validate_batch(&batch), Err(invalid()));
+
+        let mut batch = LlamaBatch::new(4, 2);
+        batch.add(LlamaToken::new(1), 0, &[1], true).unwrap();
+        assert_eq!(validate_batch(&batch), Err(invalid()));
+
+        let mut batch = LlamaBatch::new(4, 2);
+        batch.add(LlamaToken::new(1), 0, &[], true).unwrap();
+        assert_eq!(validate_batch(&batch), Err(invalid()));
+    }
+
+    /// "Empty batch rejected"
+    #[test]
+    fn empty_batch_rejected() {
+        let batch = LlamaBatch::new(4, 1);
+        assert_eq!(validate_batch(&batch), Err(invalid()));
+    }
+
+    /// "get_one batch rejected"
+    #[test]
+    fn get_one_batch_rejected() {
+        let tokens = [LlamaToken::new(1), LlamaToken::new(2)];
+        let batch = LlamaBatch::get_one(&tokens).unwrap();
+        assert_eq!(validate_batch(&batch), Err(invalid()));
+    }
+
+    #[test]
+    fn explicit_single_sequence_batch_accepted() {
+        let mut batch = LlamaBatch::new(4, 1);
+        batch.add(LlamaToken::new(1), 0, &[0], false).unwrap();
+        batch.add(LlamaToken::new(2), 1, &[0], true).unwrap();
+        assert_eq!(validate_batch(&batch), Ok(()));
+    }
+
+    /// "Prompt batch processed"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MTP_MODEL"]
+    fn prompt_batch_processed() {
+        use crate::context::params::{LlamaContextParams, LlamaContextType};
+        use crate::model::params::LlamaModelParams;
+        use crate::model::LlamaModel;
+        use crate::test_env;
+
+        let path = test_env::mtp_model_path();
+        let model = LlamaModel::load_from_file(
+            test_env::backend(),
+            &path,
+            &LlamaModelParams::default().with_load_mtp(true),
+        )
+        .expect("load model with MTP tensors");
+        let params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(256))
+            .with_n_rs_seq(4);
+        let mut target = model
+            .new_context(test_env::backend(), params.clone())
+            .expect("target context");
+        let draft = model
+            .new_context(
+                test_env::backend(),
+                params.with_context_type(LlamaContextType::Mtp),
+            )
+            .expect("draft context");
+
+        let tokens = model.vocab().tokenize(b"The quick brown fox", true, false);
+        let mut batch = LlamaBatch::new(tokens.len(), 1);
+        batch.add_sequence(&tokens, 0, false).unwrap();
+        target.decode(&mut batch).expect("decode prompt");
+
+        let mut spec = MtpSpeculative::new(target, draft, MtpSpeculativeParams::default())
+            .expect("mtp speculative");
+        spec.begin(&tokens).expect("begin");
+        spec.process(&batch).expect("process prompt batch");
+    }
 }

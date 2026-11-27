@@ -92,7 +92,10 @@ extern "C" {
 extern "C" {
     pub fn llama_rs_mtp_speculative_process(
         spec: *mut llama_rs_mtp_speculative,
-        batch: *const llama_batch,
+        tokens: *const llama_token,
+        pos: *const llama_pos,
+        output: *const bool,
+        n: usize,
     ) -> llama_rs_status;
 }
 extern "C" {

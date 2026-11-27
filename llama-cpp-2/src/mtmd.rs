@@ -211,7 +211,7 @@ impl MtmdContext {
         Ok(Self { context })
     }
 
-    /// Check whether non-causal attention mask is needed before `llama_decode`.
+    /// Check whether non-causal attention mask is needed before decoding.
     #[must_use]
     pub fn decode_use_non_causal(&self) -> bool {
         unsafe {
@@ -219,7 +219,7 @@ impl MtmdContext {
         }
     }
 
-    /// Check whether the current model uses M-RoPE for `llama_decode`.
+    /// Check whether the current model uses M-RoPE for decoding.
     ///
     /// M-RoPE (Multimodal Rotary Position Embedding) affects how positions
     /// are calculated for multimodal inputs.
@@ -752,10 +752,10 @@ impl MtmdInputChunks {
     /// Evaluate chunks using the multimodal context and LLAMA context.
     ///
     /// This helper function automatically:
-    /// 1. Runs `llama_decode()` on text chunks
-    /// 2. Runs `mtmd_encode()` on image chunks, then `mtmd_get_output_embd()` and then `llama_decode()`
+    /// 1. Runs `llama_process()` (decode) on text chunks
+    /// 2. Runs `mtmd_encode()` on image chunks, then `mtmd_get_output_embd()` and then `llama_process()` (decode)
     ///
-    /// If any of the `mtmd_encode()` or `llama_decode()` calls return non-zero, the function
+    /// If any of the `mtmd_encode()` or `llama_process()` calls return non-zero, the function
     /// stops and forwards the error.
     ///
     /// # Arguments
