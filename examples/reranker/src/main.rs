@@ -86,7 +86,11 @@ fn main() -> Result<()> {
         _ => LlamaPoolingType::Unspecified,
     };
 
+    // Each document is decoded as its own sequence, so the context must allow one
+    // sequence per document (llama.cpp rejects seq ids >= n_seq_max).
+    let n_seq_max = u32::try_from(documents.len().max(1))?;
     let ctx_params = LlamaContextParams::default()
+        .with_n_seq_max(n_seq_max)
         .with_n_threads_batch(std::thread::available_parallelism()?.get().try_into()?)
         .with_embeddings(true)
         .with_pooling_type(pooling_type);
