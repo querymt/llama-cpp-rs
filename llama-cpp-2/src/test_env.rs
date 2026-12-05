@@ -38,6 +38,10 @@ pub(crate) const MODEL: &str = "LLAMA_TEST_MODEL";
 pub(crate) const EMBED_MODEL: &str = "LLAMA_TEST_EMBED_MODEL";
 /// A GGUF with an MTP head.
 pub(crate) const MTP_MODEL: &str = "LLAMA_TEST_MTP_MODEL";
+/// Part 1 of a two-part split GGUF.
+pub(crate) const SPLIT_MODEL: &str = "LLAMA_TEST_SPLIT_MODEL";
+/// Part 2 of the split GGUF in [`SPLIT_MODEL`].
+pub(crate) const SPLIT_MODEL_PART2: &str = "LLAMA_TEST_SPLIT_MODEL_PART2";
 /// A vision model.
 #[allow(dead_code)]
 pub(crate) const VISION_MODEL: &str = "LLAMA_TEST_VISION_MODEL";

@@ -707,4 +707,64 @@ impl LlamaContextParams {
     pub fn kv_unified(&self) -> bool {
         self.context_params.kv_unified
     }
+
+    /// Set the size of the GPU cache for `MoE` experts kept in host memory, in bytes
+    /// (llama.cpp's `--moe-cache-mib`, which takes MiB). `0` disables the cache, the default.
+    /// The cache is split among the devices like the layers. Experimental upstream.
+    ///
+    /// ```rust
+    /// # use llama_cpp_2::context::params::LlamaContextParams;
+    /// let params = LlamaContextParams::default().with_moe_cache_size(1 << 30);
+    /// assert_eq!(params.moe_cache_size(), 1 << 30);
+    /// ```
+    #[must_use]
+    pub fn with_moe_cache_size(mut self, bytes: usize) -> Self {
+        self.context_params.moe_cache_size = bytes;
+        self
+    }
+
+    /// Get the `MoE` expert cache size in bytes. `0` means the cache is disabled.
+    #[must_use]
+    pub fn moe_cache_size(&self) -> usize {
+        self.context_params.moe_cache_size
+    }
+
+    /// Set the share of `MoE` cache misses computed on the CPU instead of uploaded, in `0.0..=1.0`
+    /// (llama.cpp's `--moe-cache-cpu-share`). `0.0` uploads every miss. Experimental upstream.
+    #[must_use]
+    pub fn with_moe_cache_cpu_share(mut self, share: f32) -> Self {
+        self.context_params.moe_cache_cpu_share = share;
+        self
+    }
+
+    /// Get the share of `MoE` cache misses computed on the CPU.
+    #[must_use]
+    pub fn moe_cache_cpu_share(&self) -> f32 {
+        self.context_params.moe_cache_cpu_share
+    }
+}
+
+#[cfg(test)]
+mod moe_cache_tests {
+    use super::LlamaContextParams;
+
+    #[test]
+    fn moe_cache_defaults_equal_the_llama_cpp_defaults() {
+        let raw = unsafe { llama_cpp_sys_2::llama_context_default_params() };
+        let params = LlamaContextParams::default();
+        assert_eq!(params.moe_cache_size(), raw.moe_cache_size);
+        assert_eq!(params.moe_cache_cpu_share(), raw.moe_cache_cpu_share);
+    }
+
+    #[test]
+    fn moe_cache_round_trips() {
+        let params = LlamaContextParams::default()
+            .with_moe_cache_size(4_294_967_296)
+            .with_moe_cache_cpu_share(0.25);
+        assert_eq!(params.moe_cache_size(), 4_294_967_296);
+        assert_eq!(params.moe_cache_cpu_share(), 0.25);
+        let params = params.with_moe_cache_size(0);
+        assert_eq!(params.moe_cache_size(), 0);
+        assert_eq!(params.moe_cache_cpu_share(), 0.25);
+    }
 }

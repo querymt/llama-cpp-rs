@@ -46,18 +46,38 @@ struct llama_sampler * llama_rs_sampler_init_grammar_lazy_patterns(
 
 llama_rs_status llama_rs_sampler_accept(struct llama_sampler * sampler, llama_token token);
 
+// An extra model fitted together with the main one, as plain data. It maps to
+// common_fit_extra_model: the paths, the params of the extra model's context (and model),
+// and whether it shares the main model's weights (true for an MTP context).
+struct llama_rs_fit_extra {
+    const char * const * paths;
+    size_t n_paths;
+    bool shares_model;
+    struct llama_model_params mparams;
+    struct llama_context_params cparams;
+};
+
 // Fit model/context params to device memory (wraps llama.cpp's common_fit_params).
-// Returns common_params_fit_status as an int: 0 = success, 1 = failure, 2 = error.
+// `paths` lists every file of the model, in load order. `extra` is optional (may be NULL).
+// `tensor_buft_overrides` is the writable output buffer; entries already set on `mparams` are
+// the caller's responsibility to place at its front. Returns common_params_fit_status as an
+// int: 0 = success, 1 = failure, 2 = error.
 int llama_rs_fit_params(
-    const char * path_model,
+    const char * const * paths,
+    size_t n_paths,
     struct llama_model_params * mparams,
     struct llama_context_params * cparams,
     float * tensor_split,
     struct llama_model_tensor_buft_override * tensor_buft_overrides,
     size_t * margins,
     uint32_t n_ctx_min,
-    const void * extra,
+    const struct llama_rs_fit_extra * extra,
     enum ggml_log_level log_level);
+
+// Checks that `pattern` compiles as a std::regex (ECMAScript), the dialect llama.cpp uses for
+// tensor buffer type overrides. Returns true when it compiles. Otherwise returns false and, when
+// `out_error` is not NULL, stores a message there, to be released with llama_rs_string_free.
+bool llama_rs_regex_check(const char * pattern, char ** out_error);
 
 void llama_rs_memory_breakdown_print(const struct llama_context * ctx);
 

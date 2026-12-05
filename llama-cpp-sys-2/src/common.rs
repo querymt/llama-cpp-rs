@@ -54,18 +54,34 @@ extern "C" {
         token: llama_token,
     ) -> llama_rs_status;
 }
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct llama_rs_fit_extra {
+    pub paths: *const *const ::std::os::raw::c_char,
+    pub n_paths: usize,
+    pub shares_model: bool,
+    pub mparams: llama_model_params,
+    pub cparams: llama_context_params,
+}
 extern "C" {
     pub fn llama_rs_fit_params(
-        path_model: *const ::std::os::raw::c_char,
+        paths: *const *const ::std::os::raw::c_char,
+        n_paths: usize,
         mparams: *mut llama_model_params,
         cparams: *mut llama_context_params,
         tensor_split: *mut f32,
         tensor_buft_overrides: *mut llama_model_tensor_buft_override,
         margins: *mut usize,
         n_ctx_min: u32,
-        extra: *const ::std::os::raw::c_void,
+        extra: *const llama_rs_fit_extra,
         log_level: ggml_log_level,
     ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn llama_rs_regex_check(
+        pattern: *const ::std::os::raw::c_char,
+        out_error: *mut *mut ::std::os::raw::c_char,
+    ) -> bool;
 }
 extern "C" {
     pub fn llama_rs_memory_breakdown_print(ctx: *const llama_context);

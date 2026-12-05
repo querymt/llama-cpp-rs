@@ -1,9 +1,10 @@
 //! A safe wrapper around `llama_model_params`.
 
+use crate::buffer_type::BufferType;
 use crate::context::params::LlamaContextParams;
 use crate::model::params::kv_overrides::KvOverrides;
 use crate::LlamaCppError;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::{Debug, Formatter};
 use std::pin::Pin;
 use std::ptr::null;
@@ -142,6 +143,114 @@ impl Default for LlamaSplitMode {
 /// `llama_cpp_2::max_devices()`.
 pub const LLAMA_CPP_MAX_DEVICES: usize = 16;
 
+/// How llama.cpp reads the model file: a rusty wrapper around `llama_load_mode`
+/// (`--load-mode` in llama.cpp).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum LlamaLoadMode {
+    /// Let llama.cpp choose from the device capabilities (the default).
+    #[default]
+    Auto,
+    /// No special loading mode: read the file into memory.
+    None,
+    /// Memory-map the model file.
+    Mmap,
+    /// Keep the model in RAM, so it is not swapped or compressed.
+    Mlock,
+    /// Memory-map the model file and keep it in RAM.
+    MmapMlock,
+    /// Use direct I/O if available.
+    DirectIo,
+}
+
+impl From<LlamaLoadMode> for llama_cpp_sys_2::llama_load_mode {
+    fn from(mode: LlamaLoadMode) -> Self {
+        match mode {
+            LlamaLoadMode::Auto => llama_cpp_sys_2::LLAMA_LOAD_MODE_AUTO,
+            LlamaLoadMode::None => llama_cpp_sys_2::LLAMA_LOAD_MODE_NONE,
+            LlamaLoadMode::Mmap => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP,
+            LlamaLoadMode::Mlock => llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK,
+            LlamaLoadMode::MmapMlock => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK,
+            LlamaLoadMode::DirectIo => llama_cpp_sys_2::LLAMA_LOAD_MODE_DIRECT_IO,
+        }
+    }
+}
+
+impl From<llama_cpp_sys_2::llama_load_mode> for LlamaLoadMode {
+    fn from(mode: llama_cpp_sys_2::llama_load_mode) -> Self {
+        match mode {
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_NONE => Self::None,
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP => Self::Mmap,
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK => Self::Mlock,
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK => Self::MmapMlock,
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_DIRECT_IO => Self::DirectIo,
+            // `AUTO` and any mode a newer llama.cpp adds.
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// On-demand reading of tensors the model architecture marks (such as per-layer token
+/// embeddings): a rusty wrapper around `llama_lazy_mode` (`--lazy-mode` in llama.cpp).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum LlamaLazyMode {
+    /// Always read the whole tensor up front.
+    Off,
+    /// Lazy only for marked tensors larger than 4 GiB; needs mmap (the default).
+    #[default]
+    Auto,
+    /// Read the rows of marked tensors on demand; needs mmap.
+    On,
+}
+
+impl From<LlamaLazyMode> for llama_cpp_sys_2::llama_lazy_mode {
+    fn from(mode: LlamaLazyMode) -> Self {
+        match mode {
+            LlamaLazyMode::Off => llama_cpp_sys_2::LLAMA_LAZY_MODE_OFF,
+            LlamaLazyMode::Auto => llama_cpp_sys_2::LLAMA_LAZY_MODE_AUTO,
+            LlamaLazyMode::On => llama_cpp_sys_2::LLAMA_LAZY_MODE_ON,
+        }
+    }
+}
+
+impl From<llama_cpp_sys_2::llama_lazy_mode> for LlamaLazyMode {
+    fn from(mode: llama_cpp_sys_2::llama_lazy_mode) -> Self {
+        match mode {
+            llama_cpp_sys_2::LLAMA_LAZY_MODE_OFF => Self::Off,
+            llama_cpp_sys_2::LLAMA_LAZY_MODE_ON => Self::On,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Error returned by [`LlamaModelParams::add_buft_override`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BuftOverrideError {
+    /// The pattern contains a NUL byte.
+    #[error("tensor override pattern contains a NUL byte")]
+    NulInPattern,
+    /// The pattern is not a valid regular expression for llama.cpp (`std::regex`, ECMAScript).
+    #[error("{0}")]
+    InvalidPattern(String),
+    /// The buffer type list is full (`llama_max_tensor_buft_overrides`).
+    #[error("too many tensor overrides, the maximum is {0}")]
+    TooMany(usize),
+}
+
+/// An extra model measured together with the main one by [`LlamaModelParams::fit_params`], for
+/// example the MTP draft context of a model with bundled MTP tensors.
+#[cfg(feature = "common")]
+#[derive(Debug, Clone, Copy)]
+pub struct FitExtraModel<'a> {
+    /// The files of the extra model. For an MTP context these are the main model's files.
+    pub paths: &'a [&'a CStr],
+    /// The weights are already counted in the main model (true for an MTP context).
+    pub shares_model: bool,
+    /// Model params of the extra model.
+    pub model_params: &'a LlamaModelParams,
+    /// Context params of the extra model. They follow the main context.
+    pub context_params: &'a LlamaContextParams,
+}
+
 /// Combines the two independent `use_mmap`/`use_mlock` flags this crate's public
 /// API exposes into the single `load_mode` enum llama.cpp now stores them as.
 fn load_mode_from_flags(use_mmap: bool, use_mlock: bool) -> llama_cpp_sys_2::llama_load_mode {
@@ -159,6 +268,9 @@ pub struct LlamaModelParams {
     pub(crate) params: llama_cpp_sys_2::llama_model_params,
     kv_overrides: Vec<llama_cpp_sys_2::llama_model_kv_override>,
     buft_overrides: Vec<llama_cpp_sys_2::llama_model_tensor_buft_override>,
+    /// Owned patterns of overrides added by [`LlamaModelParams::add_buft_override`]. The
+    /// pointers in `buft_overrides` address these heap buffers, which do not move with `self`.
+    buft_patterns: Vec<CString>,
     devices: Pin<Box<[llama_cpp_sys_2::ggml_backend_dev_t; LLAMA_CPP_MAX_DEVICES]>>,
     tensor_split: Vec<f32>,
     progress_callback: Option<Box<dyn FnMut(f32) -> bool>>,
@@ -172,6 +284,8 @@ impl Debug for LlamaModelParams {
             .field("vocab_only", &self.params.vocab_only)
             .field("use_mmap", &self.use_mmap())
             .field("use_mlock", &self.use_mlock())
+            .field("load_mode", &self.load_mode())
+            .field("lazy_mode", &self.lazy_mode())
             .field("split_mode", &self.split_mode())
             .field("devices", &self.devices)
             .field("kv_overrides", &"vec of kv_overrides")
@@ -299,6 +413,81 @@ impl LlamaModelParams {
         self.params.tensor_buft_overrides = self.buft_overrides.as_ptr();
     }
 
+    /// Appends a tensor buffer-type override: tensors whose name matches `pattern` are placed in
+    /// `buft` (llama.cpp's `-ot <pattern>=<buffer type>`).
+    ///
+    /// The pattern is copied into the params, so the caller's string need not outlive them.
+    /// Overrides are applied in the order they were added, and llama.cpp uses the first one
+    /// whose pattern matches a tensor. Get the buffer types from [`crate::buffer_types`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuftOverrideError::InvalidPattern`] with the regex error message when llama.cpp
+    /// (`std::regex`, ECMAScript syntax) cannot compile the pattern. The check needs the
+    /// `common` feature; without it an invalid pattern fails when the model loads.
+    pub fn add_buft_override(
+        &mut self,
+        pattern: &str,
+        buft: BufferType,
+    ) -> Result<(), BuftOverrideError> {
+        let c_pattern = CString::new(pattern).map_err(|_| BuftOverrideError::NulInPattern)?;
+        #[cfg(feature = "common")]
+        {
+            let mut error: *mut c_char = std::ptr::null_mut();
+            // SAFETY: `c_pattern` is NUL-terminated; `error` receives an owned string or NULL.
+            let valid = unsafe {
+                llama_cpp_sys_2::llama_rs_regex_check(c_pattern.as_ptr(), &raw mut error)
+            };
+            if !valid {
+                let message = if error.is_null() {
+                    "invalid regular expression".to_owned()
+                } else {
+                    // SAFETY: a non-null `error` is a NUL-terminated string we own.
+                    let message = unsafe { CStr::from_ptr(error) }
+                        .to_string_lossy()
+                        .into_owned();
+                    // SAFETY: `error` came from `llama_rs_regex_check` and is freed once.
+                    unsafe { llama_cpp_sys_2::llama_rs_string_free(error) };
+                    message
+                };
+                return Err(BuftOverrideError::InvalidPattern(message));
+            }
+        }
+        let max_buft = unsafe { llama_cpp_sys_2::llama_max_tensor_buft_overrides() };
+        if self.buft_overrides.len() > max_buft {
+            return Err(BuftOverrideError::TooMany(max_buft));
+        }
+        // The heap buffer of a `CString` does not move when the `CString` does.
+        let ptr = c_pattern.as_ptr();
+        self.buft_patterns.push(c_pattern);
+        self.push_buft_override(ptr, buft.ptr);
+        Ok(())
+    }
+
+    /// Writes `(pattern, buft)` into the terminator slot and appends a new terminator.
+    fn push_buft_override(
+        &mut self,
+        pattern: *const c_char,
+        buft: llama_cpp_sys_2::ggml_backend_buffer_type_t,
+    ) {
+        let slot = self
+            .buft_overrides
+            .last_mut()
+            .expect("buft_overrides did not have a next allocated");
+        assert!(slot.pattern.is_null(), "last buft_override was not empty");
+        slot.pattern = pattern;
+        slot.buft = buft;
+
+        // set to null pointer for panic safety (as push may move the vector, invalidating the pointer)
+        self.params.tensor_buft_overrides = null();
+        self.buft_overrides
+            .push(llama_cpp_sys_2::llama_model_tensor_buft_override {
+                pattern: std::ptr::null(),
+                buft: std::ptr::null_mut(),
+            });
+        self.params.tensor_buft_overrides = self.buft_overrides.as_ptr();
+    }
+
     /// Returns the tensor-name patterns of the buffer-type overrides currently set on these
     /// parameters, in order.
     ///
@@ -344,16 +533,19 @@ impl LlamaModelParams {
     /// are modified. In practice this means:
     /// - `n_gpu_layers` must be at its default (`-1`). Do not call
     ///   [`with_n_gpu_layers`](Self::with_n_gpu_layers) before this.
-    /// - No `tensor_buft_overrides` may be set. Do not call
-    ///   [`add_cpu_buft_override`](Self::add_cpu_buft_override) or
-    ///   [`add_cpu_moe_override`](Self::add_cpu_moe_override) before this.
+    /// - Tensor overrides set before the call (for example with
+    ///   [`add_buft_override`](Self::add_buft_override)) are kept, in front of the output, and
+    ///   count as set by the user: the fit may still reduce the context size, but it fails with
+    ///   [`FitError::Failure`] when it would have to move layers.
     /// - No tensor split may be set. A split from
     ///   [`with_tensor_split`](Self::with_tensor_split) is discarded and replaced by the fitted one.
     /// - `cparams.n_ctx` is only auto-selected if it is `0`; otherwise it is left alone.
     ///
     /// # Arguments
     ///
-    /// - `model_path` — path to the GGUF model file.
+    /// - `paths` — every file of the model in load order (a split model's parts, plus any extra
+    ///   shards). Must not be empty.
+    /// - `extra` — an extra model measured together with this one, such as an MTP draft context.
     /// - `cparams` — context parameters; `n_ctx` may be modified (see above).
     /// - `margins` — memory margin per device in bytes. Must have at least
     ///   `llama_max_devices()` elements.
@@ -369,55 +561,101 @@ impl LlamaModelParams {
     /// # Errors
     ///
     /// Returns [`FitError::Failure`] if no fitting allocation could be found, or
-    /// [`FitError::Error`] on a hard error (e.g. the model file could not be read).
+    /// [`FitError::Error`] on a hard error (an empty `paths`, or a model file that could not be
+    /// read). On either error the tensor overrides set before the call are still in place.
     pub fn fit_params(
         mut self: Pin<&mut Self>,
-        model_path: &CStr,
+        paths: &[&CStr],
+        extra: Option<FitExtraModel<'_>>,
         cparams: &mut LlamaContextParams,
         margins: &mut [usize],
         n_ctx_min: u32,
         log_level: llama_cpp_sys_2::ggml_log_level,
     ) -> Result<FitResult, FitError> {
+        if paths.is_empty() {
+            return Err(FitError::Error);
+        }
         let max_devices = unsafe { llama_cpp_sys_2::llama_max_devices() };
         let max_buft = unsafe { llama_cpp_sys_2::llama_max_tensor_buft_overrides() };
+
+        // The overrides the caller set, without the terminator.
+        let preset: Vec<llama_cpp_sys_2::llama_model_tensor_buft_override> = self
+            .buft_overrides
+            .iter()
+            .filter(|o| !o.pattern.is_null())
+            .copied()
+            .collect();
+        if preset.len() > max_buft {
+            return Err(FitError::Error);
+        }
 
         // Allocate tensor_split output buffer.
         self.tensor_split.clear();
         self.tensor_split.resize(max_devices, 0.0);
 
-        // Reset and resize buft_overrides for fit output (null-terminated).
-        self.buft_overrides.clear();
-        self.buft_overrides.resize(
-            max_buft + 1,
-            llama_cpp_sys_2::llama_model_tensor_buft_override {
-                pattern: std::ptr::null(),
-                buft: std::ptr::null_mut(),
-            },
-        );
+        // Output buffer for the overrides (null-terminated). The preset entries go first, which is
+        // how upstream lays out user-set overrides: fit sees them and writes after them.
+        let terminator = llama_cpp_sys_2::llama_model_tensor_buft_override {
+            pattern: std::ptr::null(),
+            buft: std::ptr::null_mut(),
+        };
+        let mut output = vec![terminator; max_buft + 1];
+        output[..preset.len()].copy_from_slice(&preset);
+        self.buft_overrides = output;
 
-        // Clear pointers before the call — fit writes directly into the buffers above.
         self.params.tensor_split = null::<f32>();
-        self.params.tensor_buft_overrides = null();
+        self.params.tensor_buft_overrides = if preset.is_empty() {
+            null()
+        } else {
+            self.buft_overrides.as_ptr()
+        };
+
+        let path_ptrs: Vec<*const c_char> = paths.iter().map(|p| p.as_ptr()).collect();
+        let extra_paths: Vec<*const c_char> = extra
+            .as_ref()
+            .map_or_else(Vec::new, |e| e.paths.iter().map(|p| p.as_ptr()).collect());
+        let extra_raw = extra.as_ref().map(|e| llama_cpp_sys_2::llama_rs_fit_extra {
+            paths: extra_paths.as_ptr(),
+            n_paths: extra_paths.len(),
+            shares_model: e.shares_model,
+            mparams: e.model_params.params,
+            cparams: e.context_params.context_params,
+        });
 
         let status = unsafe {
             llama_cpp_sys_2::llama_rs_fit_params(
-                model_path.as_ptr(),
+                path_ptrs.as_ptr(),
+                path_ptrs.len(),
                 &raw mut self.params,
                 &raw mut cparams.context_params,
                 self.tensor_split.as_mut_ptr(),
                 self.buft_overrides.as_mut_ptr(),
                 margins.as_mut_ptr(),
                 n_ctx_min,
-                std::ptr::null_mut(),
+                extra_raw
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
                 log_level,
             )
         };
 
         // llama_rs_fit_params returns common_params_fit_status: 0 = success, 1 = failure, 2 = error.
-        match status {
-            0 => {}
-            1 => return Err(FitError::Failure),
-            _ => return Err(FitError::Error),
+        if status != 0 {
+            // Keep only what the caller set, so the params stay usable for an unfitted load.
+            let mut restored = preset.clone();
+            restored.push(terminator);
+            self.buft_overrides = restored;
+            self.params.tensor_buft_overrides = if preset.is_empty() {
+                null()
+            } else {
+                self.buft_overrides.as_ptr()
+            };
+            self.params.tensor_split = null::<f32>();
+            return Err(if status == 1 {
+                FitError::Failure
+            } else {
+                FitError::Error
+            });
         }
 
         // Wire the owned buffers into the raw params.
@@ -457,9 +695,8 @@ impl LlamaModelParams {
     /// this crate's public API still exposes.
     #[must_use]
     pub fn use_mmap(&self) -> bool {
-        // `LLAMA_LOAD_MODE_AUTO` generally translates to `use_mmap`.
-        // FIXME(madsmtm): Change this API to expose the load mode directly,
-        // instead of making it two methods.
+        // `LLAMA_LOAD_MODE_AUTO` generally translates to `use_mmap`. Use
+        // [`load_mode`](Self::load_mode) to read the mode itself.
         matches!(
             self.params.load_mode,
             llama_cpp_sys_2::LLAMA_LOAD_MODE_AUTO
@@ -475,6 +712,39 @@ impl LlamaModelParams {
             self.params.load_mode,
             llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK | llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK
         )
+    }
+
+    /// The load mode (llama.cpp's `--load-mode`).
+    ///
+    /// ```
+    /// # use llama_cpp_2::model::params::{LlamaLoadMode, LlamaModelParams};
+    /// assert_eq!(LlamaModelParams::default().load_mode(), LlamaLoadMode::Auto);
+    /// ```
+    #[must_use]
+    pub fn load_mode(&self) -> LlamaLoadMode {
+        self.params.load_mode.into()
+    }
+
+    /// Sets the load mode. [`with_use_mmap`](Self::with_use_mmap) and
+    /// [`with_use_mlock`](Self::with_use_mlock) keep working on top of it.
+    #[must_use]
+    pub fn with_load_mode(mut self, load_mode: LlamaLoadMode) -> Self {
+        self.params.load_mode = load_mode.into();
+        self
+    }
+
+    /// The lazy mode (llama.cpp's `--lazy-mode`).
+    #[must_use]
+    pub fn lazy_mode(&self) -> LlamaLazyMode {
+        self.params.lazy_mode.into()
+    }
+
+    /// Sets the lazy mode: on-demand reading of tensors the model architecture marks.
+    /// `On` and `Auto` need a memory-mapped load mode.
+    #[must_use]
+    pub fn with_lazy_mode(mut self, lazy_mode: LlamaLazyMode) -> Self {
+        self.params.lazy_mode = lazy_mode.into();
+        self
     }
 
     /// get the split mode
@@ -722,6 +992,7 @@ impl Default for LlamaModelParams {
                 pattern: std::ptr::null(),
                 buft: std::ptr::null_mut(),
             }],
+            buft_patterns: Vec::new(),
             devices: Box::pin([std::ptr::null_mut(); 16]),
             tensor_split: Vec::new(),
             progress_callback: None,
@@ -732,7 +1003,8 @@ impl Default for LlamaModelParams {
 #[cfg(test)]
 mod tests {
     use super::kv_overrides::ParamOverrideValue;
-    use super::{LlamaModelParams, LlamaSplitMode};
+    use super::{LlamaLazyMode, LlamaLoadMode, LlamaModelParams, LlamaSplitMode};
+    use crate::buffer_type::BufferType;
     use std::pin::pin;
 
     #[test]
@@ -875,5 +1147,176 @@ mod tests {
 
         assert!(!first && !second, "returning false signals an abort");
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn load_mode_round_trips_every_variant() {
+        for mode in [
+            LlamaLoadMode::Auto,
+            LlamaLoadMode::None,
+            LlamaLoadMode::Mmap,
+            LlamaLoadMode::Mlock,
+            LlamaLoadMode::MmapMlock,
+            LlamaLoadMode::DirectIo,
+        ] {
+            assert_eq!(
+                LlamaModelParams::default().with_load_mode(mode).load_mode(),
+                mode
+            );
+        }
+        assert_eq!(LlamaModelParams::default().load_mode(), LlamaLoadMode::Auto);
+    }
+
+    #[test]
+    fn load_mode_stays_consistent_with_use_mmap_and_use_mlock() {
+        let params = LlamaModelParams::default()
+            .with_load_mode(LlamaLoadMode::MmapMlock)
+            .with_use_mmap(false);
+        assert_eq!(params.load_mode(), LlamaLoadMode::Mlock);
+
+        let params = LlamaModelParams::default()
+            .with_use_mmap(true)
+            .with_use_mlock(true);
+        assert_eq!(params.load_mode(), LlamaLoadMode::MmapMlock);
+        let params = LlamaModelParams::default()
+            .with_use_mmap(false)
+            .with_use_mlock(false);
+        assert_eq!(params.load_mode(), LlamaLoadMode::None);
+    }
+
+    #[test]
+    fn lazy_mode_round_trips_every_variant() {
+        for mode in [LlamaLazyMode::Off, LlamaLazyMode::Auto, LlamaLazyMode::On] {
+            assert_eq!(
+                LlamaModelParams::default().with_lazy_mode(mode).lazy_mode(),
+                mode
+            );
+        }
+        assert_eq!(LlamaModelParams::default().lazy_mode(), LlamaLazyMode::Auto);
+    }
+
+    #[test]
+    fn buft_override_keeps_patterns_in_insertion_order_after_the_source_is_dropped() {
+        let _ = crate::test_env::backend();
+        let mut params = LlamaModelParams::default();
+        {
+            let first = String::from("ffn_.*_exps");
+            let second = String::from("blk\\.0\\..*");
+            params.add_buft_override(&first, BufferType::cpu()).unwrap();
+            params
+                .add_buft_override(&second, BufferType::cpu())
+                .unwrap();
+        }
+        // The params move, as builder chaining moves them; the patterns must stay valid.
+        let params = params.with_n_gpu_layers(1);
+        assert_eq!(
+            params.tensor_buft_override_patterns(),
+            vec!["ffn_.*_exps".to_owned(), "blk\\.0\\..*".to_owned()],
+        );
+        assert!(!params.params.tensor_buft_overrides.is_null());
+    }
+
+    #[cfg(feature = "common")]
+    #[test]
+    fn buft_override_rejects_an_invalid_regex_with_the_regex_message() {
+        use super::BuftOverrideError;
+        let _ = crate::test_env::backend();
+        let mut params = LlamaModelParams::default();
+        let err = params
+            .add_buft_override("blk.(0", BufferType::cpu())
+            .expect_err("unbalanced parenthesis is not a regex");
+        match err {
+            BuftOverrideError::InvalidPattern(message) => assert!(!message.is_empty()),
+            other => panic!("unexpected error {other:?}"),
+        }
+        assert!(params.tensor_buft_override_patterns().is_empty());
+    }
+
+    #[cfg(feature = "common")]
+    #[test]
+    fn fit_params_keeps_preset_overrides_when_the_call_fails_on_a_missing_path() {
+        use super::FitError;
+        use crate::context::params::LlamaContextParams;
+        let _ = crate::test_env::backend();
+        let mut params = LlamaModelParams::default();
+        params
+            .add_buft_override("token_embd", BufferType::cpu())
+            .unwrap();
+        let mut params = std::pin::pin!(params);
+        let mut cparams = LlamaContextParams::default();
+        let mut margins = vec![0usize; crate::max_devices()];
+        let err = params
+            .as_mut()
+            .fit_params(
+                &[c"/definitely/not/here.gguf"],
+                None,
+                &mut cparams,
+                &mut margins,
+                512,
+                llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR,
+            )
+            .expect_err("a missing model cannot be fitted");
+        assert!(matches!(err, FitError::Error | FitError::Failure));
+        assert_eq!(
+            params.tensor_buft_override_patterns(),
+            vec!["token_embd".to_owned()]
+        );
+        assert!(!params.params.tensor_buft_overrides.is_null());
+    }
+
+    #[cfg(feature = "common")]
+    #[test]
+    fn fit_params_rejects_an_empty_path_list() {
+        use super::FitError;
+        use crate::context::params::LlamaContextParams;
+        let mut params = std::pin::pin!(LlamaModelParams::default());
+        let mut cparams = LlamaContextParams::default();
+        let mut margins = vec![0usize; crate::max_devices()];
+        let err = params
+            .as_mut()
+            .fit_params(
+                &[],
+                None,
+                &mut cparams,
+                &mut margins,
+                512,
+                llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR,
+            )
+            .expect_err("no paths cannot be fitted");
+        assert_eq!(err, FitError::Error);
+    }
+
+    /// Live: fit a model with an MTP head together with its MTP draft context.
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_MTP_MODEL"]
+    fn fit_params_live_mtp_extra_model() {
+        use super::FitExtraModel;
+        use crate::context::params::{LlamaContextParams, LlamaContextType};
+        use std::ffi::CString;
+        let _ = crate::test_env::backend();
+        let path = crate::test_env::mtp_model_path();
+        let cpath = CString::new(path.to_str().expect("utf8 path")).unwrap();
+        let mut params = std::pin::pin!(LlamaModelParams::default().with_load_mtp(true));
+        let mut cparams = LlamaContextParams::default();
+        let draft_model = LlamaModelParams::default().with_load_mtp(true);
+        let draft_ctx = LlamaContextParams::default()
+            .with_context_type(LlamaContextType::Mtp)
+            .with_n_rs_seq(0);
+        let mut margins = vec![0usize; crate::max_devices()];
+        let result = params.as_mut().fit_params(
+            &[cpath.as_c_str()],
+            Some(FitExtraModel {
+                paths: &[cpath.as_c_str()],
+                shares_model: true,
+                model_params: &draft_model,
+                context_params: &draft_ctx,
+            }),
+            &mut cparams,
+            &mut margins,
+            512,
+            llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR,
+        );
+        assert!(result.is_ok(), "fit with an MTP extra model: {result:?}");
     }
 }

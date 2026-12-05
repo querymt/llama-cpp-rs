@@ -387,6 +387,55 @@ impl LlamaModel {
         Ok(LlamaModel { model })
     }
 
+    /// Loads a model from an ordered list of files.
+    ///
+    /// Use this for a split model whose files do not follow the
+    /// `<name>-00001-of-0000N.gguf` naming, or to load a model together with extra GGUF files
+    /// (llama.cpp's `--shard`). The paths must be in the order llama.cpp expects, and llama.cpp
+    /// checks that together they make up one consistent model.
+    ///
+    /// # Errors
+    ///
+    /// See [`LlamaModelLoadError`]: an empty list is [`LlamaModelLoadError::NoPaths`], a path that
+    /// does not exist is [`LlamaModelLoadError::PathNotFound`], and a set of files llama.cpp
+    /// rejects is [`LlamaModelLoadError::NullResult`].
+    #[tracing::instrument(skip_all, fields(params))]
+    pub fn load_from_splits<P: AsRef<Path>>(
+        _: &LlamaBackend,
+        paths: &[P],
+        params: &LlamaModelParams,
+    ) -> Result<Self, LlamaModelLoadError> {
+        if paths.is_empty() {
+            return Err(LlamaModelLoadError::NoPaths);
+        }
+        let mut cstrings = Vec::with_capacity(paths.len());
+        for path in paths {
+            let path = path.as_ref();
+            if !path.exists() {
+                return Err(LlamaModelLoadError::PathNotFound(path.to_path_buf()));
+            }
+            let path_str = path
+                .to_str()
+                .ok_or_else(|| LlamaModelLoadError::PathToStrError(path.to_path_buf()))?;
+            cstrings.push(CString::new(path_str)?);
+        }
+        let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
+
+        // SAFETY: `ptrs` holds `ptrs.len()` valid NUL-terminated strings that outlive the call.
+        let llama_model = unsafe {
+            llama_cpp_sys_2::llama_model_load_from_splits(
+                ptrs.as_mut_ptr(),
+                ptrs.len(),
+                params.params,
+            )
+        };
+
+        let model = Ptr::new(llama_model).ok_or(LlamaModelLoadError::NullResult)?;
+
+        tracing::debug!(n_paths = paths.len(), "Loaded model from splits");
+        Ok(LlamaModel { model })
+    }
+
     /// Initializes a lora adapter from a file.
     ///
     /// # Errors
@@ -687,10 +736,11 @@ impl From<llama_cpp_sys_2::llama_dflash_variant> for DflashVariant {
 
 #[cfg(test)]
 mod tests {
-    use super::DflashVariant;
+    use super::{DflashVariant, LlamaModel};
     use crate::context::params::LlamaContextParams;
     use crate::gguf::GgufContext;
     use crate::test_env;
+    use crate::LlamaModelLoadError;
 
     #[test]
     fn dflash_variant_known_values() {
@@ -778,6 +828,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn load_from_splits_rejects_an_empty_path_list() {
+        let paths: [&str; 0] = [];
+        let err = LlamaModel::load_from_splits(
+            test_env::backend(),
+            &paths,
+            &crate::model::params::LlamaModelParams::default(),
+        )
+        .expect_err("an empty list cannot load");
+        assert_eq!(err, LlamaModelLoadError::NoPaths);
+    }
+
+    #[test]
+    fn load_from_splits_rejects_a_missing_path() {
+        let err = LlamaModel::load_from_splits(
+            test_env::backend(),
+            &["/definitely/not/here/model-00001-of-00002.gguf"],
+            &crate::model::params::LlamaModelParams::default(),
+        )
+        .expect_err("a missing file cannot load");
+        assert!(matches!(err, LlamaModelLoadError::PathNotFound(_)));
+    }
+
+    /// Live: load a two-part split model from its part paths.
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_SPLIT_MODEL (part 1) and LLAMA_TEST_SPLIT_MODEL_PART2"]
+    fn load_from_splits_live_two_part_model() {
+        let part1 = test_env::require_path(test_env::SPLIT_MODEL);
+        let part2 = test_env::require_path(test_env::SPLIT_MODEL_PART2);
+        let model = LlamaModel::load_from_splits(
+            test_env::backend(),
+            &[part1, part2],
+            &crate::model::params::LlamaModelParams::default(),
+        )
+        .expect("a two-part split model loads");
+        assert!(model.n_vocab() > 0);
+    }
+
     /// "Fit params with one model path"
     #[cfg(feature = "common")]
     #[test]
@@ -796,7 +884,8 @@ mod tests {
         let result = params
             .as_mut()
             .fit_params(
-                &cpath,
+                &[cpath.as_c_str()],
+                None,
                 &mut cparams,
                 &mut margins,
                 512,

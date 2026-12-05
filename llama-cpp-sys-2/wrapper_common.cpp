@@ -4,6 +4,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <regex>
 #include <string>
 #include <stdint.h>
 #include <vector>
@@ -123,31 +124,85 @@ extern "C" llama_rs_status llama_rs_sampler_accept(struct llama_sampler * sample
     }
 }
 
-// Thin pass-through to llama.cpp's common_fit_params (a C++ symbol in libcommon).
+// Wraps llama.cpp's common_fit_params (a C++ symbol in libcommon).
 // Returns common_params_fit_status as an int: 0 = success, 1 = failure, 2 = error.
 extern "C" int llama_rs_fit_params(
-    const char * path_model,
+    const char * const * paths,
+    size_t n_paths,
     struct llama_model_params * mparams,
     struct llama_context_params * cparams,
     float * tensor_split,
     struct llama_model_tensor_buft_override * tensor_buft_overrides,
     size_t * margins,
     uint32_t n_ctx_min,
-    const void * extra,
+    const struct llama_rs_fit_extra * extra,
     enum ggml_log_level log_level) {
     try {
+        if (!paths || n_paths == 0 || !mparams || !cparams) {
+            return static_cast<int>(COMMON_PARAMS_FIT_STATUS_ERROR);
+        }
+        std::vector<std::string> paths_model;
+        paths_model.reserve(n_paths);
+        for (size_t i = 0; i < n_paths; ++i) {
+            paths_model.emplace_back(paths[i] ? paths[i] : "");
+        }
+
+        // common_fit_extra_model points at (and may adjust) its own copies of the params.
+        std::vector<std::string> paths_extra;
+        llama_model_params mparams_extra{};
+        llama_context_params cparams_extra{};
+        common_fit_extra_model extra_model{};
+        if (extra) {
+            for (size_t i = 0; i < extra->n_paths; ++i) {
+                paths_extra.emplace_back(extra->paths && extra->paths[i] ? extra->paths[i] : "");
+            }
+            mparams_extra = extra->mparams;
+            cparams_extra = extra->cparams;
+            extra_model.paths_model  = paths_extra;
+            extra_model.mparams      = &mparams_extra;
+            extra_model.cparams      = &cparams_extra;
+            extra_model.shares_model = extra->shares_model;
+        }
+
         return static_cast<int>(common_fit_params(
-            std::vector<std::string>{path_model ? path_model : ""},
+            paths_model,
             mparams,
             cparams,
             tensor_split,
             tensor_buft_overrides,
             margins,
             n_ctx_min,
-            static_cast<const common_fit_extra_model *>(extra),
+            extra ? &extra_model : nullptr,
             log_level));
     } catch (...) {
         return static_cast<int>(COMMON_PARAMS_FIT_STATUS_ERROR);
+    }
+}
+
+extern "C" bool llama_rs_regex_check(const char * pattern, char ** out_error) {
+    if (out_error) {
+        *out_error = nullptr;
+    }
+    if (!pattern) {
+        if (out_error) {
+            *out_error = llama_rs_dup_string("null pattern");
+        }
+        return false;
+    }
+    try {
+        std::regex re(pattern);
+        (void) re;
+        return true;
+    } catch (const std::regex_error & e) {
+        if (out_error) {
+            *out_error = llama_rs_dup_string(e.what());
+        }
+        return false;
+    } catch (...) {
+        if (out_error) {
+            *out_error = llama_rs_dup_string("invalid regular expression");
+        }
+        return false;
     }
 }
 

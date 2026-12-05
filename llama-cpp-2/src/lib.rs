@@ -24,6 +24,7 @@ use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::string::FromUtf8Error;
 
+pub mod buffer_type;
 pub mod context;
 pub mod gguf;
 pub mod llama_backend;
@@ -46,6 +47,7 @@ pub mod token;
 pub mod token_type;
 pub mod vocab;
 
+pub use crate::buffer_type::{buffer_types, BufferType};
 pub use crate::context::session::{LlamaStateSeqFlags, SeqState};
 
 #[cfg(feature = "common")]
@@ -361,6 +363,12 @@ pub enum LlamaModelLoadError {
     /// Failed to convert the path to a rust str. This means the path was not valid unicode
     #[error("failed to convert path {0} to str")]
     PathToStrError(PathBuf),
+    /// No model file was given to a split-list load.
+    #[error("no model files given")]
+    NoPaths,
+    /// A model file given to a split-list load does not exist.
+    #[error("model file {0} does not exist")]
+    PathNotFound(PathBuf),
 }
 
 /// An error that can occur when loading a model.
