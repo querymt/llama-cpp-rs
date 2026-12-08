@@ -374,8 +374,11 @@ impl LlamaModelParams {
 
 impl LlamaModelParams {
     /// Adds buffer type overides to move all mixture-of-experts layers to CPU.
+    ///
+    /// The pattern is llama.cpp's `LLM_FFN_EXPS_REGEX`, which also covers fused `gate_up`
+    /// expert tensors.
     pub fn add_cpu_moe_override(self: Pin<&mut Self>) {
-        self.add_cpu_buft_override(c"\\.ffn_(up|down|gate)_(ch|)exps");
+        self.add_cpu_buft_override(c"\\.ffn_(up|down|gate|gate_up)_(ch|)exps");
     }
 
     /// Appends a buffer type override to the model parameters, to move layers matching pattern to CPU.
@@ -747,6 +750,27 @@ impl LlamaModelParams {
         self
     }
 
+    /// Whether the host buffer type is bypassed (llama.cpp's `--no-host`).
+    ///
+    /// With it, host weights are not placed in pinned (page-locked) memory, so uploads to a
+    /// device are slower. Off by default.
+    ///
+    /// ```
+    /// # use llama_cpp_2::model::params::LlamaModelParams;
+    /// assert!(!LlamaModelParams::default().no_host());
+    /// ```
+    #[must_use]
+    pub fn no_host(&self) -> bool {
+        self.params.no_host
+    }
+
+    /// Sets whether the host buffer type is bypassed (llama.cpp's `--no-host`).
+    #[must_use]
+    pub fn with_no_host(mut self, no_host: bool) -> Self {
+        self.params.no_host = no_host;
+        self
+    }
+
     /// get the split mode
     ///
     /// # Errors
@@ -1008,6 +1032,17 @@ mod tests {
     use std::pin::pin;
 
     #[test]
+    fn no_host_defaults_to_the_llama_cpp_default_and_round_trips() {
+        let raw = unsafe { llama_cpp_sys_2::llama_model_default_params() };
+        let params = LlamaModelParams::default();
+        assert_eq!(params.no_host(), raw.no_host);
+        assert!(!params.no_host());
+        let params = params.with_no_host(true);
+        assert!(params.no_host());
+        assert!(!params.with_no_host(false).no_host());
+    }
+
+    #[test]
     fn tensor_buft_override_patterns_empty_by_default() {
         // Fresh params carry only the null-terminator entry, so no patterns are reported.
         assert!(LlamaModelParams::default()
@@ -1025,7 +1060,7 @@ mod tests {
         params.as_mut().add_cpu_moe_override();
         assert_eq!(
             params.tensor_buft_override_patterns(),
-            vec!["\\.ffn_(up|down|gate)_(ch|)exps".to_owned()],
+            vec!["\\.ffn_(up|down|gate|gate_up)_(ch|)exps".to_owned()],
         );
     }
 
