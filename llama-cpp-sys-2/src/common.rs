@@ -55,7 +55,7 @@ extern "C" {
     ) -> llama_rs_status;
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_rs_fit_extra {
     pub paths: *const *const ::std::os::raw::c_char,
     pub n_paths: usize,
