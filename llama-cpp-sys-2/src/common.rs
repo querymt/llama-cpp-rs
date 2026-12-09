@@ -135,3 +135,6 @@ extern "C" {
 extern "C" {
     pub fn llama_rs_string_free(ptr: *mut ::std::os::raw::c_char);
 }
+extern "C" {
+    pub fn llama_rs_context_can_seq_rm(ctx: *mut llama_context) -> ::std::os::raw::c_int;
+}

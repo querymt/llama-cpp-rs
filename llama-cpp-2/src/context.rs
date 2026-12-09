@@ -599,6 +599,47 @@ impl<'model> LlamaContext<'model> {
     pub fn print_memory_breakdown(&self) {
         unsafe { llama_cpp_sys_2::llama_rs_memory_breakdown_print(self.context.as_ptr()) }
     }
+
+    /// Probe what this context can do when the end of a sequence is removed
+    /// (llama.cpp's `common_context_can_seq_rm`).
+    ///
+    /// The probe decodes two tokens and then clears the memory, so call it on a fresh
+    /// context, before it holds anything worth keeping.
+    #[cfg(feature = "common")]
+    pub fn can_seq_rm(&mut self) -> SeqRmSupport {
+        let raw =
+            unsafe { llama_cpp_sys_2::llama_rs_context_can_seq_rm(self.context.as_mut_ptr()) };
+        SeqRmSupport::from_raw(raw)
+    }
+}
+
+/// What a context can do when part of a sequence is removed.
+///
+/// Mirrors llama.cpp's `common_context_seq_rm_type`.
+#[cfg(feature = "common")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqRmSupport {
+    /// Removal is not supported (no memory module, or the probe failed).
+    None,
+    /// Any range at the end of a sequence can be removed.
+    Partial,
+    /// Only whole sequences can be removed (recurrent and hybrid models, sliding-window
+    /// models without `swa_full`).
+    WholeSequencesOnly,
+    /// Partial removal is possible, bounded by the model's recurrent-state history.
+    Bounded,
+}
+
+#[cfg(feature = "common")]
+impl SeqRmSupport {
+    fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Partial,
+            2 => Self::WholeSequencesOnly,
+            3 => Self::Bounded,
+            _ => Self::None,
+        }
+    }
 }
 
 impl Drop for LlamaContext<'_> {
@@ -664,6 +705,28 @@ mod tests {
             batch.outputs().to_vec(),
             batch.n_tokens(),
         )
+    }
+
+    /// Prints what the probe reports for `LLAMA_TEST_MODEL`. For a `qwen35` (hybrid)
+    /// model the expected answer is `WholeSequencesOnly`.
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn can_seq_rm_reports_the_model_memory_kind() {
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let support = ctx.can_seq_rm();
+        println!(
+            "can_seq_rm = {support:?}, is_hybrid = {}, is_recurrent = {}, n_swa = {}",
+            model.is_hybrid(),
+            model.is_recurrent(),
+            model.n_swa()
+        );
+        if model.is_hybrid() || model.is_recurrent() {
+            assert_eq!(support, SeqRmSupport::WholeSequencesOnly);
+        }
+        // The probe clears the memory.
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), -1);
     }
 
     /// "Multi-sequence token decoded"

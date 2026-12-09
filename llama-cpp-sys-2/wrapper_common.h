@@ -116,6 +116,13 @@ llama_rs_status llama_rs_mtp_speculative_accept(
     struct llama_rs_mtp_speculative * spec,
     uint16_t n_accepted);
 
+// What a context can do when part of a sequence is removed. Mirrors
+// common_context_seq_rm_type: 0 = no memory / not supported, 1 = partial sequences,
+// 2 = whole sequences only, 3 = partial sequences, bounded by n_rs_seq.
+// NOTE: like common_context_can_seq_rm, this clears the memory of the context, so call
+// it on a fresh context.
+int llama_rs_context_can_seq_rm(struct llama_context * ctx);
+
 void llama_rs_string_free(char * ptr);
 
 #ifdef __cplusplus

@@ -388,3 +388,14 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_accept(
         return LLAMA_RS_STATUS_EXCEPTION;
     }
 }
+
+extern "C" int llama_rs_context_can_seq_rm(struct llama_context * ctx) {
+    if (!ctx) {
+        return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    }
+    try {
+        return (int) common_context_can_seq_rm(ctx);
+    } catch (...) {
+        return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    }
+}

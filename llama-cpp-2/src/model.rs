@@ -234,6 +234,14 @@ impl LlamaModel {
         unsafe { llama_cpp_sys_2::llama_model_is_hybrid(self.model.as_ptr()) }
     }
 
+    /// Returns the sliding-window attention size of the model, `0` when it has none.
+    ///
+    /// Wraps `llama_model_n_swa`.
+    #[must_use]
+    pub fn n_swa(&self) -> i32 {
+        unsafe { llama_cpp_sys_2::llama_model_n_swa(self.model.as_ptr()) }
+    }
+
     /// Returns the number of layers within the model.
     pub fn n_layer(&self) -> u32 {
         // It's never possible for this to panic because while the API interface is defined as an int32_t,
