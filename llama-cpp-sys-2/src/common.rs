@@ -138,3 +138,18 @@ extern "C" {
 extern "C" {
     pub fn llama_rs_context_can_seq_rm(ctx: *mut llama_context) -> ::std::os::raw::c_int;
 }
+extern "C" {
+    pub fn llama_rs_mtp_speculative_get_state(
+        spec: *mut llama_rs_mtp_speculative,
+        out_has_state: *mut bool,
+        out_data: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> llama_rs_status;
+}
+extern "C" {
+    pub fn llama_rs_mtp_speculative_set_state(
+        spec: *mut llama_rs_mtp_speculative,
+        data: *const u8,
+        len: usize,
+    ) -> llama_rs_status;
+}

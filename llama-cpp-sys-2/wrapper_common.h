@@ -123,6 +123,21 @@ llama_rs_status llama_rs_mtp_speculative_accept(
 // it on a fresh context.
 int llama_rs_context_can_seq_rm(struct llama_context * ctx);
 
+// Speculative state of sequence 0 (common_speculative_get_state / _set_state).
+// get_state: on OK, *out_has_state tells whether the implementation holds state; when true,
+// *out_data / *out_len hold a malloc'ed copy, to be released with llama_rs_string_free
+// (cast to char *). When *out_has_state is false, *out_data is NULL and *out_len is 0.
+llama_rs_status llama_rs_mtp_speculative_get_state(
+    struct llama_rs_mtp_speculative * spec,
+    bool * out_has_state,
+    uint8_t ** out_data,
+    size_t * out_len);
+
+llama_rs_status llama_rs_mtp_speculative_set_state(
+    struct llama_rs_mtp_speculative * spec,
+    const uint8_t * data,
+    size_t len);
+
 void llama_rs_string_free(char * ptr);
 
 #ifdef __cplusplus

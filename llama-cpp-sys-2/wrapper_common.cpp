@@ -399,3 +399,58 @@ extern "C" int llama_rs_context_can_seq_rm(struct llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 }
+
+extern "C" llama_rs_status llama_rs_mtp_speculative_get_state(
+    struct llama_rs_mtp_speculative * spec,
+    bool * out_has_state,
+    uint8_t ** out_data,
+    size_t * out_len) {
+    if (!spec || !spec->spec || !out_has_state || !out_data || !out_len) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+    *out_has_state = false;
+    *out_data = nullptr;
+    *out_len = 0;
+
+    try {
+        std::vector<uint8_t> data;
+        if (!common_speculative_get_state(spec->spec, LLAMA_RS_MTP_SEQ_ID, data)) {
+            return LLAMA_RS_STATUS_OK;
+        }
+        *out_has_state = true;
+        if (!data.empty()) {
+            auto * buf = static_cast<uint8_t *>(std::malloc(data.size()));
+            if (!buf) {
+                *out_has_state = false;
+                return LLAMA_RS_STATUS_ALLOCATION_FAILED;
+            }
+            std::memcpy(buf, data.data(), data.size());
+            *out_data = buf;
+            *out_len = data.size();
+        }
+        return LLAMA_RS_STATUS_OK;
+    } catch (...) {
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+
+extern "C" llama_rs_status llama_rs_mtp_speculative_set_state(
+    struct llama_rs_mtp_speculative * spec,
+    const uint8_t * data,
+    size_t len) {
+    if (!spec || !spec->spec || (!data && len > 0)) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+
+    try {
+        std::vector<uint8_t> bytes;
+        if (len > 0) {
+            bytes.assign(data, data + len);
+        }
+        common_speculative_set_state(spec->spec, LLAMA_RS_MTP_SEQ_ID, bytes);
+        return LLAMA_RS_STATUS_OK;
+    } catch (...) {
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+

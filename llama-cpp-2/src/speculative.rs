@@ -206,6 +206,56 @@ impl<'model> MtpSpeculative<'model> {
         };
         status_to_result(status)
     }
+
+    /// Copy the speculative state of sequence 0 (`common_speculative_get_state`).
+    ///
+    /// Returns `None` when the implementation holds no state to save.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if llama.cpp rejects the call.
+    pub fn state(&mut self) -> Result<Option<Vec<u8>>, MtpSpeculativeError> {
+        let mut has_state = false;
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let mut len = 0_usize;
+        let status = unsafe {
+            llama_cpp_sys_2::llama_rs_mtp_speculative_get_state(
+                self.raw.as_mut_ptr(),
+                &raw mut has_state,
+                &raw mut data,
+                &raw mut len,
+            )
+        };
+        status_to_result(status)?;
+        if !has_state {
+            return Ok(None);
+        }
+        let bytes = if data.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: the shim returned `len` readable bytes in a malloc'ed buffer.
+            let copy = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+            unsafe { llama_cpp_sys_2::llama_rs_string_free(data.cast()) };
+            copy
+        };
+        Ok(Some(bytes))
+    }
+
+    /// Restore the speculative state of sequence 0 (`common_speculative_set_state`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if llama.cpp rejects the call.
+    pub fn set_state(&mut self, data: &[u8]) -> Result<(), MtpSpeculativeError> {
+        let status = unsafe {
+            llama_cpp_sys_2::llama_rs_mtp_speculative_set_state(
+                self.raw.as_mut_ptr(),
+                data.as_ptr(),
+                data.len(),
+            )
+        };
+        status_to_result(status)
+    }
 }
 
 impl Drop for MtpSpeculative<'_> {
@@ -329,5 +379,66 @@ mod tests {
             .expect("mtp speculative");
         spec.begin(&tokens).expect("begin");
         spec.process(&batch).expect("process prompt batch");
+    }
+
+    /// The state of a speculative object can be read and put back, and `begin` starts a
+    /// second request on the same object.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MTP_MODEL"]
+    fn state_round_trips_and_begin_restarts() {
+        use crate::context::params::{LlamaContextParams, LlamaContextType};
+        use crate::model::params::LlamaModelParams;
+        use crate::model::LlamaModel;
+        use crate::test_env;
+
+        let path = test_env::mtp_model_path();
+        let model = LlamaModel::load_from_file(
+            test_env::backend(),
+            &path,
+            &LlamaModelParams::default().with_load_mtp(true),
+        )
+        .expect("load model with MTP tensors");
+        let params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(256))
+            .with_n_rs_seq(4);
+        let mut target = model
+            .new_context(test_env::backend(), params.clone())
+            .expect("target context");
+        let draft = model
+            .new_context(
+                test_env::backend(),
+                params.with_context_type(LlamaContextType::Mtp),
+            )
+            .expect("draft context");
+
+        let tokens = model.vocab().tokenize(b"The quick brown fox", true, false);
+        let mut batch = LlamaBatch::new(tokens.len(), 1);
+        batch.add_sequence(&tokens, 0, true).unwrap();
+        target.decode(&mut batch).expect("decode prompt");
+
+        let mut spec = MtpSpeculative::new(target, draft, MtpSpeculativeParams::default())
+            .expect("mtp speculative");
+        spec.begin(&tokens).expect("begin");
+        spec.process(&batch).expect("process prompt batch");
+
+        let state = spec.state().expect("get state");
+        println!(
+            "speculative state: {:?} bytes",
+            state.as_ref().map(Vec::len)
+        );
+        if let Some(bytes) = &state {
+            spec.set_state(bytes).expect("set state");
+        }
+
+        // A second request on the same object.
+        spec.target_context_mut().clear_kv_cache();
+        spec.draft_context_mut().clear_kv_cache();
+        let mut batch = LlamaBatch::new(tokens.len(), 1);
+        batch.add_sequence(&tokens, 0, true).unwrap();
+        spec.target_context_mut()
+            .decode(&mut batch)
+            .expect("decode again");
+        spec.begin(&tokens).expect("begin a second request");
+        spec.process(&batch).expect("process again");
     }
 }
