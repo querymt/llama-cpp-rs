@@ -74,6 +74,7 @@ extern "C" {
         margins: *mut usize,
         n_ctx_min: u32,
         extra: *const llama_rs_fit_extra,
+        auto_moe_cache: bool,
         log_level: ggml_log_level,
     ) -> ::std::os::raw::c_int;
 }

@@ -17,6 +17,10 @@ pub mod kv_overrides;
 pub struct FitResult {
     /// The context size after fitting (may have been reduced from the requested value).
     pub n_ctx: u32,
+    /// The MoE expert cache size in bytes after fitting. It is what the fit picked when it ran
+    /// with `auto_moe_cache` (see [`LlamaModelParams::fit_params_with_options`]); otherwise the
+    /// value the context params already held. `0` means no cache.
+    pub moe_cache_size: usize,
 }
 
 /// Error returned by [`LlamaModelParams::fit_params`].
@@ -567,12 +571,41 @@ impl LlamaModelParams {
     /// [`FitError::Error`] on a hard error (an empty `paths`, or a model file that could not be
     /// read). On either error the tensor overrides set before the call are still in place.
     pub fn fit_params(
+        self: Pin<&mut Self>,
+        paths: &[&CStr],
+        extra: Option<FitExtraModel<'_>>,
+        cparams: &mut LlamaContextParams,
+        margins: &mut [usize],
+        n_ctx_min: u32,
+        log_level: llama_cpp_sys_2::ggml_log_level,
+    ) -> Result<FitResult, FitError> {
+        self.fit_params_with_options(
+            paths, extra, cparams, margins, n_ctx_min, false, log_level,
+        )
+    }
+
+    /// Like [`fit_params`](Self::fit_params), and with `auto_moe_cache` also sizes the MoE expert
+    /// cache (llama.cpp's `--moe-cache-mib auto`).
+    ///
+    /// The fit then picks the largest cache that fits the free device memory, keeping the
+    /// experts in host memory, and stores it in `cparams` and in [`FitResult::moe_cache_size`].
+    /// It only does so when `cparams` holds no cache size
+    /// ([`with_moe_cache_size`](LlamaContextParams::with_moe_cache_size) of `0`, the default). The
+    /// fit leaves the cache at `0` and falls back to the usual layer offload when there is no
+    /// discrete GPU to hold one, the experts cannot be cached (`no_host`, repacked weights) or
+    /// too little memory is left. Experimental upstream.
+    ///
+    /// All other arguments, requirements and errors are those of
+    /// [`fit_params`](Self::fit_params).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_params_with_options(
         mut self: Pin<&mut Self>,
         paths: &[&CStr],
         extra: Option<FitExtraModel<'_>>,
         cparams: &mut LlamaContextParams,
         margins: &mut [usize],
         n_ctx_min: u32,
+        auto_moe_cache: bool,
         log_level: llama_cpp_sys_2::ggml_log_level,
     ) -> Result<FitResult, FitError> {
         if paths.is_empty() {
@@ -638,6 +671,7 @@ impl LlamaModelParams {
                 extra_raw
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),
+                auto_moe_cache,
                 log_level,
             )
         };
@@ -667,6 +701,7 @@ impl LlamaModelParams {
 
         Ok(FitResult {
             n_ctx: cparams.context_params.n_ctx,
+            moe_cache_size: cparams.context_params.moe_cache_size,
         })
     }
 }
@@ -1319,6 +1354,58 @@ mod tests {
             )
             .expect_err("no paths cannot be fitted");
         assert_eq!(err, FitError::Error);
+    }
+
+    #[cfg(feature = "common")]
+    #[test]
+    fn fit_params_with_options_rejects_an_empty_path_list() {
+        use super::FitError;
+        use crate::context::params::LlamaContextParams;
+        let mut params = std::pin::pin!(LlamaModelParams::default());
+        let mut cparams = LlamaContextParams::default();
+        let mut margins = vec![0usize; crate::max_devices()];
+        let err = params
+            .as_mut()
+            .fit_params_with_options(
+                &[],
+                None,
+                &mut cparams,
+                &mut margins,
+                512,
+                true,
+                llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR,
+            )
+            .expect_err("no paths cannot be fitted");
+        assert_eq!(err, FitError::Error);
+    }
+
+    /// Live: with `auto_moe_cache` the fit sets the cache size itself or leaves it at 0, and
+    /// reports in `FitResult` what it put in the context params.
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn fit_params_auto_moe_cache_reports_the_cache_size() {
+        use crate::context::params::LlamaContextParams;
+        use std::ffi::CString;
+        let _ = crate::test_env::backend();
+        let path = crate::test_env::model_path();
+        let cpath = CString::new(path.to_str().expect("utf8 path")).unwrap();
+        let mut params = std::pin::pin!(LlamaModelParams::default());
+        let mut cparams = LlamaContextParams::default();
+        let mut margins = vec![0usize; crate::max_devices()];
+        let result = params
+            .as_mut()
+            .fit_params_with_options(
+                &[cpath.as_c_str()],
+                None,
+                &mut cparams,
+                &mut margins,
+                512,
+                true,
+                llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR,
+            )
+            .expect("fit succeeds for a small model");
+        assert_eq!(result.moe_cache_size, cparams.moe_cache_size());
     }
 
     /// Live: fit a model with an MTP head together with its MTP draft context.

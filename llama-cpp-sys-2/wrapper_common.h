@@ -62,6 +62,9 @@ struct llama_rs_fit_extra {
 // `tensor_buft_overrides` is the writable output buffer; entries already set on `mparams` are
 // the caller's responsibility to place at its front. Returns common_params_fit_status as an
 // int: 0 = success, 1 = failure, 2 = error.
+// `auto_moe_cache` lets the fit size the MoE expert cache (llama.cpp's `--moe-cache-mib auto`): it
+// then sets `cparams->moe_cache_size`, which must be 0 on entry, to the size it picked (0 when it
+// found no room for a cache).
 int llama_rs_fit_params(
     const char * const * paths,
     size_t n_paths,
@@ -72,6 +75,7 @@ int llama_rs_fit_params(
     size_t * margins,
     uint32_t n_ctx_min,
     const struct llama_rs_fit_extra * extra,
+    bool auto_moe_cache,
     enum ggml_log_level log_level);
 
 // Checks that `pattern` compiles as a std::regex (ECMAScript), the dialect llama.cpp uses for

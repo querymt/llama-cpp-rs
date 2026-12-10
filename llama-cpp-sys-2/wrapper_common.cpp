@@ -136,6 +136,7 @@ extern "C" int llama_rs_fit_params(
     size_t * margins,
     uint32_t n_ctx_min,
     const struct llama_rs_fit_extra * extra,
+    bool auto_moe_cache,
     enum ggml_log_level log_level) {
     try {
         if (!paths || n_paths == 0 || !mparams || !cparams) {
@@ -173,6 +174,7 @@ extern "C" int llama_rs_fit_params(
             margins,
             n_ctx_min,
             extra ? &extra_model : nullptr,
+            auto_moe_cache,
             log_level));
     } catch (...) {
         return static_cast<int>(COMMON_PARAMS_FIT_STATUS_ERROR);
