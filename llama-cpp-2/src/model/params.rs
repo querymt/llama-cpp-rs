@@ -558,8 +558,14 @@ impl LlamaModelParams {
     ///
     /// # Thread safety
     ///
-    /// This function is **not** thread safe: the underlying C call mutates the global
-    /// llama logger state.
+    /// The underlying C call swaps the process-global llama logger for the duration of the fit.
+    /// This function holds the crate's logger lock for that time, so fits and calls to
+    /// [`send_logs_to_tracing`](crate::send_logs_to_tracing) or
+    /// [`LlamaBackend::void_logs`](crate::llama_backend::LlamaBackend::void_logs) never overlap.
+    /// A second caller waits for the fit to finish. Code that sets the logger through llama.cpp
+    /// directly, outside this crate, is not covered.
+    ///
+    /// Log lines other threads write while a fit runs go through the fit's temporary callback.
     ///
     /// # Errors
     ///
@@ -625,6 +631,7 @@ impl LlamaModelParams {
             cparams: e.context_params.context_params,
         });
 
+        let _logger = crate::lock_logger();
         let status = unsafe {
             llama_cpp_sys_2::llama_rs_fit_params(
                 path_ptrs.as_ptr(),

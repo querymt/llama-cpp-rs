@@ -656,6 +656,30 @@ pub fn list_llama_ggml_backend_devices() -> Vec<LlamaBackendDevice> {
     devices
 }
 
+/// Serializes every change to llama.cpp's process-global logger.
+///
+/// llama.cpp keeps its log callback and the callback's data pointer in two plain globals
+/// without a lock. Setting them from two threads can leave a callback paired with another
+/// callback's data. `common_fit_params` makes it worse: it installs a callback whose data
+/// points into its own stack frame and puts the previous callback back when it returns, so two
+/// overlapping fits (or a fit and a [`send_logs_to_tracing`] call) can leave the logger pointing
+/// at a frame that no longer exists. The next log line from any thread then crashes the process
+/// (SIGBUS or SIGSEGV).
+///
+/// Every function here that sets the logger, directly or through a C call that does, holds this
+/// lock for the duration. It cannot stop a log line from another thread that is already running
+/// the fit's temporary callback when the fit ends; that window is small and only exists while a
+/// fit and unrelated logging overlap.
+static LOGGER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Hold [`LOGGER_LOCK`]. The lock guards no data, so a panic while it is held does not poison
+/// anything that matters.
+pub(crate) fn lock_logger() -> std::sync::MutexGuard<'static, ()> {
+    LOGGER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Options to configure how llama.cpp logs are intercepted.
 #[derive(Default, Debug, Clone)]
 pub struct LogOptions {
@@ -743,6 +767,7 @@ pub fn send_logs_to_tracing(options: LogOptions) {
         GGML_STATE.get_or_init(|| Box::new(log::State::new(log::Module::GGML, options))),
     ) as *const _;
 
+    let _logger = lock_logger();
     unsafe {
         llama_cpp_sys_2::llama_log_set(Some(logs_to_trace), llama_heap_state as *mut _);
 

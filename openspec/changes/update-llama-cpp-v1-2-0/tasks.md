@@ -61,7 +61,7 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
 
 ## 4. MTP helper and detokenize fix (commit 2)
 
-- [ ] 4.1 Add `MtpSpeculative::from_linked(LinkedContexts, MtpSpeculativeParams)`:
+- [x] 4.1 Add `MtpSpeculative::from_linked(LinkedContexts, MtpSpeculativeParams)`:
   - check parameters first, so `n_min > n_max` returns `InvalidParams`;
   - on init failure, drop the draft explicitly before the target (design D2);
   - document both constructors, and point MTP users of linked models to `from_linked`.
@@ -72,7 +72,7 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
 
   Verify with `cargo test -p llama-cpp-2 -- --ignored speculative`.
 
-  **Status:** `from_linked`, `validate_params` and the unit test "Invalid MTP parameters" are done and passing. The `#[ignore]` test `mtp_from_linked_contexts` is written but NOT verified: no model with an MTP head is available locally (`Qwen3.5-0.8B` fails with a null `Mtp` draft context). Needs `LLAMA_TEST_MTP_MODEL`.
+  **Status:** done and verified. `mtp_from_linked_contexts` passes on `Qwen3.5-0.8B-Q4_0.gguf` (unsloth/Qwen3.5-0.8B-MTP-GGUF, which has `nextn_predict_layers` and 4 MTP tensors). A plain `Qwen3.5-0.8B-Q5_K_M` has no MTP head and cannot be used.
 - [x] 4.2 In `vocab.rs`:
   - factor `fn required_len(result: i32) -> usize` out of `detokenize_into`, panicking with `"output string would've been larger than 2GB"` on `i32::MIN` and using `unsigned_abs` otherwise (design D3);
   - add a `# Panics` section to the `detokenize`/`detokenize_into` docs.
@@ -119,12 +119,13 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
 - [x] 7.2 Run smoke tests with local models: `simple` with `LLAMA_TEST_MODEL`, `embeddings` with `LLAMA_TEST_EMBED_MODEL`, and `mtmd` with the vision pair and a PNG image. Verify that each completes and gives output comparable to the pre-update build.
 - [ ] 7.3 With every `LLAMA_TEST_*` variable set, run `cargo test --features mtmd -- --ignored`, and verify that all ignored tests pass.
 
-  **Status: partly run.** With `LLAMA_TEST_MODEL` (gemma-3-270m), `LLAMA_TEST_EMBED_MODEL` (bge-small), and `LLAMA_TEST_VISION_MODEL` + `LLAMA_TEST_MMPROJ` (Qwen3.5-0.8B) set, the 40 ignored lib tests pass. Not run, because the models are unavailable here:
-  - `LLAMA_TEST_MTP_MODEL`: `speculative::tests::*` (including `mtp_from_linked_contexts`, task 4.1);
+  **Status: mostly run, 2 groups not run.** With `LLAMA_TEST_MODEL` (gemma-3-270m), `LLAMA_TEST_EMBED_MODEL` (bge-small), `LLAMA_TEST_MTP_MODEL` (Qwen3.5-0.8B-Q4_0), and `LLAMA_TEST_VISION_MODEL` + `LLAMA_TEST_MMPROJ` (Qwen3.5-0.8B), all 44 selected ignored lib tests pass when run **serially** (`-- --test-threads=1`). Not run, because the models are unavailable here:
   - `LLAMA_TEST_AUDIO_MODEL` + `LLAMA_TEST_AUDIO_MMPROJ`: `sinc_resampling_selected`;
   - `LLAMA_TEST_SPLIT_MODEL`(+`_PART2`): `load_from_splits_live_two_part_model` (the only split model locally is 35B).
 
-  `default_options_match_plain_constructors` returns early on the vision-only projector (allowed by the spec). The literal `-- --ignored` command also forces three `ignore`-marked doc examples (`context.rs:418`, `context.rs:473`, `model.rs:537`) to compile, and they fail; they predate this change. Use `--lib` to avoid them.
+  `default_options_match_plain_constructors` returns early on the vision-only projector (allowed by the spec).
+
+  **Known flake, predates this change:** run in parallel (the default), the ignored suite dies with SIGBUS (exit 138) in roughly 1 run in 5. Measured on one Apple-silicon Mac with Metal: v1.1.0 (090e7e1, 36 tests) crashed 4/20 verified, plus 2/14 earlier with the exit code not recorded; this change (44 tests) crashed 8/38. The rates are not distinguishable, and the same suite passes 44/44 serially. Both crash logs end right after an MTP draft context finished reserving its graph while another model was loading. **Cause found and fixed:** `common_fit_params` swaps llama.cpp's process-global logger (a callback and a data pointer, set without a lock) for a callback whose data lives in the fit's stack frame, and restores the old one when it returns. Two overlapping fits, or a fit and `send_logs_to_tracing`/`void_logs`, could leave the logger pointing at a dead frame, and the next log line from any thread then crashed. `fit_params`, `void_logs` and `send_logs_to_tracing` now take one process-wide lock (`lock_logger` in `lib.rs`). **Check:** 30 parallel runs of the ignored suite (44 tests, without the two whose models are missing) gave 0 SIGBUS (before: 8/38). One run in 30 failed in `speculative::tests::state_round_trips_and_begin_restarts` with a Metal `kIOGPUCommandBufferCallbackErrorInvalidResource` (decode error -3), a different failure that is not explained; it may be a separate flake of concurrent Metal use. A log line written by another thread while a fit runs can still reach the fit's temporary callback, a small window that only the C++ side can close. Until the Metal failure is understood, running the ignored suite with `--test-threads=1` is still the safe way. The literal `-- --ignored` command also forces three `ignore`-marked doc examples (`context.rs:418`, `context.rs:473`, `model.rs:537`) to compile, and they fail; they predate this change. Use `--lib` to avoid them.
 - [x] 7.4 Run `openspec validate update-llama-cpp-v1-2-0 --strict` and commit groups 5–7 as "Update llama.cpp to v1.2.0: new APIs". Verify that validation passes and that `git rebase -x 'cargo build --workspace' HEAD~3` succeeds. In the PR description, list the breaking changes:
   - `new_context_with_ctx_other` removed, migrate to `LinkedContexts`;
   - `MtpSpeculative` drop order;

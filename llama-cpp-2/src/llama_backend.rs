@@ -95,6 +95,7 @@ impl LlamaBackend {
         ) {
         }
 
+        let _logger = crate::lock_logger();
         unsafe {
             llama_cpp_sys_2::llama_log_set(Some(void_log), std::ptr::null_mut());
         }
