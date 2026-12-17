@@ -9,6 +9,7 @@
 //! | `LLAMA_TEST_EMBED_MODEL` | an encoder embedding GGUF (BERT-style) |
 //! | `LLAMA_TEST_MTP_MODEL` | a GGUF with an MTP head |
 //! | `LLAMA_TEST_VISION_MODEL` + `LLAMA_TEST_MMPROJ` | a vision model and its vision-only mmproj |
+//! | `LLAMA_TEST_AUDIO_MODEL` + `LLAMA_TEST_AUDIO_MMPROJ` | optional: a model and an mmproj that can take audio input |
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -48,6 +49,13 @@ pub(crate) const VISION_MODEL: &str = "LLAMA_TEST_VISION_MODEL";
 /// The vision-only multimodal projector for [`VISION_MODEL`].
 #[allow(dead_code)]
 pub(crate) const MMPROJ: &str = "LLAMA_TEST_MMPROJ";
+
+/// An optional model whose projector accepts audio input.
+#[allow(dead_code)]
+pub(crate) const AUDIO_MODEL: &str = "LLAMA_TEST_AUDIO_MODEL";
+/// The audio-capable multimodal projector for [`AUDIO_MODEL`].
+#[allow(dead_code)]
+pub(crate) const AUDIO_MMPROJ: &str = "LLAMA_TEST_AUDIO_MMPROJ";
 
 /// Resolve the path in environment variable `var`, panicking with a message that names
 /// the variable when it is unset or empty.

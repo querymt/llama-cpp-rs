@@ -242,6 +242,15 @@ impl LlamaModel {
         unsafe { llama_cpp_sys_2::llama_model_n_swa(self.model.as_ptr()) }
     }
 
+    /// The number of layers that use sliding-window attention.
+    ///
+    /// This is 0 for a model without sliding-window attention (see [`Self::n_swa`], which is
+    /// the window size), and never more than [`Self::n_layer`].
+    #[must_use]
+    pub fn n_layer_swa(&self) -> i32 {
+        unsafe { llama_cpp_sys_2::llama_model_n_layer_swa(self.model.as_ptr()) }
+    }
+
     /// Returns the number of layers within the model.
     pub fn n_layer(&self) -> u32 {
         // It's never possible for this to panic because while the API interface is defined as an int32_t,
@@ -695,6 +704,7 @@ impl Drop for LlamaModel {
 
 /// The head on the block of a DFlash draft model, as detected by the model loader.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DflashVariant {
     /// Not a DFlash draft model.
     None,
@@ -709,6 +719,25 @@ pub enum DflashVariant {
     /// A value from a llama.cpp version that this crate does not know.
     Unknown(i32),
 }
+
+/// Matching on [`DflashVariant`] needs a wildcard arm, because the enum is `#[non_exhaustive]`:
+///
+/// ```compile_fail,E0004
+/// use llama_cpp_2::model::DflashVariant;
+///
+/// fn describe(v: DflashVariant) -> &'static str {
+///     match v {
+///         DflashVariant::None => "none",
+///         DflashVariant::Dflash => "dflash",
+///         DflashVariant::Dflash2 => "dflash2",
+///         DflashVariant::Dspark => "dspark",
+///         DflashVariant::Lilicorr => "lilicorr",
+///         DflashVariant::Unknown(_) => "unknown",
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+mod non_exhaustive_dflash_variant {}
 
 impl From<llama_cpp_sys_2::llama_dflash_variant> for DflashVariant {
     #[allow(clippy::useless_conversion)]
@@ -764,6 +793,21 @@ mod tests {
             DflashVariant::from(42 as llama_cpp_sys_2::llama_dflash_variant),
             DflashVariant::Unknown(42)
         );
+    }
+
+    /// "Count bounded by layer count", and "Model without sliding-window attention"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn n_layer_swa_is_bounded() {
+        let model = test_env::load_model(&test_env::model_path());
+        let n = model.n_layer_swa();
+        let n_layer = i32::try_from(model.n_layer()).unwrap();
+        assert!((0..=n_layer).contains(&n), "n_layer_swa = {n}");
+        if model.n_swa() == 0 {
+            assert_eq!(n, 0);
+        } else {
+            assert!(n > 0);
+        }
     }
 
     /// "Ordinary model"

@@ -187,6 +187,8 @@ raw_enum! {
         MostlyQ2_0 = LLAMA_FTYPE_MOSTLY_Q2_0,
         /// Mostly F8_E4M3.
         MostlyF8E4m3 = LLAMA_FTYPE_MOSTLY_F8_E4M3,
+        /// Mostly PTQ1_0 (ternary, group size 128; 1-D tensors are not quantized).
+        MostlyPtq1_0 = LLAMA_FTYPE_MOSTLY_PTQ1_0,
         /// The file type was not specified in the file and has been guessed.
         Guessed = LLAMA_FTYPE_GUESSED,
     }
@@ -286,6 +288,8 @@ raw_enum! {
         Q2_0 = GGML_TYPE_Q2_0,
         /// 8-bit float (E4M3).
         F8E4m3 = GGML_TYPE_F8_E4M3,
+        /// PTQ1_0 (ternary, group size 128).
+        Ptq1_0 = GGML_TYPE_PTQ1_0,
     }
 }
 
@@ -1032,6 +1036,7 @@ mod tests {
         sys::LLAMA_FTYPE_MOSTLY_Q1_0,
         sys::LLAMA_FTYPE_MOSTLY_Q2_0,
         sys::LLAMA_FTYPE_MOSTLY_F8_E4M3,
+        sys::LLAMA_FTYPE_MOSTLY_PTQ1_0,
         sys::LLAMA_FTYPE_GUESSED,
     ];
 
@@ -1073,6 +1078,7 @@ mod tests {
         sys::GGML_TYPE_Q1_0,
         sys::GGML_TYPE_Q2_0,
         sys::GGML_TYPE_F8_E4M3,
+        sys::GGML_TYPE_PTQ1_0,
     ];
 
     #[test]
@@ -1097,6 +1103,22 @@ mod tests {
         };
         assert_eq!(LlamaFtype::MostlyQ4KM.name(), expected);
         assert!(!expected.is_empty());
+    }
+
+    /// "PTQ1_0 name lookup"
+    #[test]
+    fn ptq1_0_name_lookup() {
+        let expected = unsafe {
+            CStr::from_ptr(sys::llama_ftype_name(sys::LLAMA_FTYPE_MOSTLY_PTQ1_0))
+                .to_str()
+                .unwrap()
+        };
+        assert_eq!(LlamaFtype::MostlyPtq1_0.name(), expected);
+        assert!(!expected.is_empty());
+        assert_eq!(
+            sys::ggml_type::from(GgmlType::Ptq1_0),
+            sys::GGML_TYPE_PTQ1_0
+        );
     }
 
     /// "Known type round trip"

@@ -361,6 +361,34 @@ impl Drop for MtmdContext {
     }
 }
 
+/// Options for decoding media files and buffers into bitmaps.
+///
+/// Start from [`Default`], which matches what [`MtmdBitmap::from_file`] and
+/// [`MtmdBitmap::from_buffer`] use. Video parameters keep upstream's defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MtmdHelperOptions {
+    /// Use sinc resampling instead of the default when audio is resampled to the projector's
+    /// sample rate.
+    pub audio_resample_sinc: bool,
+}
+
+impl MtmdHelperOptions {
+    /// Chooses sinc resampling for audio.
+    #[must_use]
+    pub fn with_audio_resample_sinc(mut self, on: bool) -> Self {
+        self.audio_resample_sinc = on;
+        self
+    }
+
+    /// Starts from upstream's defaults and overrides only the fields exposed here.
+    pub(crate) fn to_raw(self) -> llama_cpp_sys_2::mtmd_helper_init_opt {
+        let mut raw = unsafe { llama_cpp_sys_2::mtmd_helper_init_opt_default() };
+        raw.audio_resample_sinc = self.audio_resample_sinc;
+        raw
+    }
+}
+
 /// Safe wrapper around `mtmd_bitmap`.
 ///
 /// Represents bitmap data for images or audio that can be processed
@@ -455,7 +483,8 @@ impl MtmdBitmap {
     /// Create a bitmap from a file.
     ///
     /// Supported formats:
-    /// - Images: formats supported by `stb_image` (jpg, png, bmp, gif, etc.)
+    /// - Images: jpg, png, gif, bmp, tga and pnm, decoded by Wuffs. webp and video need ffmpeg,
+    ///   which this crate does not build.
     /// - Audio: formats supported by miniaudio (wav, mp3, flac)
     ///
     /// Audio files are auto-detected based on magic bytes.
@@ -477,23 +506,37 @@ impl MtmdBitmap {
     /// * `CStringError` - Path contains null bytes
     /// * `NullResult` - File could not be loaded or processed
     ///
-    /// This function is thread-safe.
+    /// This function is thread-safe. It is [`Self::from_file_with_options`] with the default
+    /// options.
     pub fn from_file(
         ctx: &MtmdContext,
         path: &str,
         placeholder: bool,
     ) -> Result<Self, MtmdBitmapError> {
+        Self::from_file_with_options(ctx, path, placeholder, MtmdHelperOptions::default())
+    }
+
+    /// Like [`Self::from_file`], with explicit [`MtmdHelperOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::from_file`].
+    pub fn from_file_with_options(
+        ctx: &MtmdContext,
+        path: &str,
+        placeholder: bool,
+        options: MtmdHelperOptions,
+    ) -> Result<Self, MtmdBitmapError> {
         let path_cstr = CString::new(path)?;
-        // This helper now returns a wrapper struct (bitmap + an optional video
-        // decoding context) instead of a bare pointer. `video_ctx` is only set
-        // when MTMD_VIDEO is enabled at compile time; this crate does not build
-        // with it on, so it is always null here and only the bitmap matters.
+        // This helper returns a wrapper struct (bitmap + an optional video decoding context).
+        // `video_ctx` is only set when MTMD_VIDEO is enabled at compile time; this crate does
+        // not build with it on, so it is always null here and only the bitmap matters.
         let wrapper = unsafe {
             llama_cpp_sys_2::mtmd_helper_bitmap_init_from_file(
                 ctx.context.as_ptr(),
                 path_cstr.as_ptr(),
                 placeholder,
-                llama_cpp_sys_2::mtmd_helper_init_opt_default(),
+                options.to_raw(),
             )
         };
 
@@ -504,7 +547,8 @@ impl MtmdBitmap {
     /// Create a bitmap from a buffer containing file data.
     ///
     /// Supported formats:
-    /// - Images: formats supported by `stb_image` (jpg, png, bmp, gif, etc.)
+    /// - Images: jpg, png, gif, bmp, tga and pnm, decoded by Wuffs. webp and video need ffmpeg,
+    ///   which this crate does not build.
     /// - Audio: formats supported by miniaudio (wav, mp3, flac)
     ///
     /// Audio files are auto-detected based on magic bytes.
@@ -525,21 +569,35 @@ impl MtmdBitmap {
     ///
     /// * `NullResult` - Buffer could not be processed
     ///
-    /// This function is thread-safe.
+    /// This function is thread-safe. It is [`Self::from_buffer_with_options`] with the default
+    /// options.
     pub fn from_buffer(
         ctx: &MtmdContext,
         data: &[u8],
         placeholder: bool,
     ) -> Result<Self, MtmdBitmapError> {
-        // See the comment in `from_file`: this returns a wrapper struct now, and
-        // `video_ctx` is always null since MTMD_VIDEO is not enabled in this build.
+        Self::from_buffer_with_options(ctx, data, placeholder, MtmdHelperOptions::default())
+    }
+
+    /// Like [`Self::from_buffer`], with explicit [`MtmdHelperOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::from_buffer`].
+    pub fn from_buffer_with_options(
+        ctx: &MtmdContext,
+        data: &[u8],
+        placeholder: bool,
+        options: MtmdHelperOptions,
+    ) -> Result<Self, MtmdBitmapError> {
+        // See the comment in `from_file_with_options`: `video_ctx` is always null here.
         let wrapper = unsafe {
             llama_cpp_sys_2::mtmd_helper_bitmap_init_from_buf(
                 ctx.context.as_ptr(),
                 data.as_ptr(),
                 data.len(),
                 placeholder,
-                llama_cpp_sys_2::mtmd_helper_init_opt_default(),
+                options.to_raw(),
             )
         };
 
@@ -1281,6 +1339,7 @@ pub fn mtmd_media_meta(buf: &[u8]) -> Result<MtmdMediaMeta, MtmdMediaMetaError> 
 ///
 /// **Experimental:** it follows upstream's audio-generation API, which is experimental.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MtmdGenAudioType {
     /// The projector does not generate audio.
     None,
@@ -1312,6 +1371,8 @@ pub enum MtmdGenAudioType {
     TinyVoca,
     /// VoxCPM2.
     Voxcpm2,
+    /// Reverb.
+    Reverb,
     /// A pipeline that this crate does not know.
     Unknown(u32),
 }
@@ -1336,10 +1397,26 @@ impl From<llama_cpp_sys_2::mtmd_gen_audio_type> for MtmdGenAudioType {
             sys::MTMD_GEN_AUDIO_TYPE_KOKORO => Self::Kokoro,
             sys::MTMD_GEN_AUDIO_TYPE_TINY_VOCA => Self::TinyVoca,
             sys::MTMD_GEN_AUDIO_TYPE_VOXCPM2 => Self::Voxcpm2,
+            sys::MTMD_GEN_AUDIO_TYPE_REVERB => Self::Reverb,
             other => Self::Unknown(other as u32),
         }
     }
 }
+
+/// Matching on [`MtmdGenAudioType`] needs a wildcard arm, because the enum is `#[non_exhaustive]`:
+///
+/// ```compile_fail,E0004
+/// use llama_cpp_2::mtmd::MtmdGenAudioType;
+///
+/// fn describe(t: MtmdGenAudioType) -> &'static str {
+///     match t {
+///         MtmdGenAudioType::None => "none",
+///         MtmdGenAudioType::Unknown(_) => "unknown",
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+mod non_exhaustive_gen_audio_type {}
 
 /// What a projector reports about audio generation.
 ///
@@ -1636,6 +1713,7 @@ mod tests {
                 MtmdGenAudioType::TinyVoca,
             ),
             (sys::MTMD_GEN_AUDIO_TYPE_VOXCPM2, MtmdGenAudioType::Voxcpm2),
+            (sys::MTMD_GEN_AUDIO_TYPE_REVERB, MtmdGenAudioType::Reverb),
         ];
         for (raw, expected) in known {
             assert_eq!(MtmdGenAudioType::from(raw), expected);
@@ -1711,6 +1789,98 @@ mod tests {
         )
         .expect("init mtmd");
         (model, ctx)
+    }
+
+    /// "Options with the default value" equal upstream's defaults for the exposed fields.
+    #[test]
+    fn default_options_match_upstream() {
+        let upstream = unsafe { llama_cpp_sys_2::mtmd_helper_init_opt_default() };
+        let ours = MtmdHelperOptions::default().to_raw();
+        assert_eq!(ours.audio_resample_sinc, upstream.audio_resample_sinc);
+        assert_eq!(ours, upstream);
+
+        let sinc = MtmdHelperOptions::default()
+            .with_audio_resample_sinc(true)
+            .to_raw();
+        assert!(sinc.audio_resample_sinc);
+        // Video parameters are untouched.
+        assert_eq!(sinc.video_params, upstream.video_params);
+    }
+
+    /// "Options with a NUL path": rejected before anything is decoded.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn options_with_nul_path() {
+        let (_model, ctx) = vision_context();
+        let err = MtmdBitmap::from_file_with_options(
+            &ctx,
+            "bad\0path.png",
+            false,
+            MtmdHelperOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MtmdBitmapError::CStringError(_)));
+    }
+
+    /// A 4x3 P6 PNM image, which Wuffs decodes.
+    fn pnm_4x3() -> Vec<u8> {
+        let mut buf = b"P6\n4 3\n255\n".to_vec();
+        buf.extend((0..4 * 3 * 3).map(|i| (i * 7) as u8));
+        buf
+    }
+
+    /// "PNM buffer accepted"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn pnm_buffer_accepted() {
+        let (_model, ctx) = vision_context();
+        let bitmap = MtmdBitmap::from_buffer(&ctx, &pnm_4x3(), false).expect("pnm decodes");
+        assert_eq!((bitmap.nx(), bitmap.ny()), (4, 3));
+        assert!(!bitmap.is_audio());
+    }
+
+    /// "Default options match the plain constructors" (WAV buffer); skipped without audio.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_VISION_MODEL and LLAMA_TEST_MMPROJ"]
+    fn default_options_match_plain_constructors() {
+        let (_model, ctx) = vision_context();
+        if !ctx.support_audio() {
+            eprintln!("skipped: the projector has no audio input");
+            return;
+        }
+        let wav = wav(16_000, 1);
+        let plain = MtmdBitmap::from_buffer(&ctx, &wav, false).expect("plain");
+        let with =
+            MtmdBitmap::from_buffer_with_options(&ctx, &wav, false, MtmdHelperOptions::default())
+                .expect("with options");
+        assert_eq!(plain.data(), with.data());
+    }
+
+    /// "Sinc resampling selected": a 48 kHz WAV is resampled to the projector's rate.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_AUDIO_MODEL and LLAMA_TEST_AUDIO_MMPROJ"]
+    fn sinc_resampling_selected() {
+        let model = test_env::load_model(&test_env::require_path(test_env::AUDIO_MODEL));
+        let mmproj = test_env::require_path(test_env::AUDIO_MMPROJ);
+        let ctx = MtmdContext::init_from_file(
+            mmproj.to_str().expect("utf8 path"),
+            &model,
+            &MtmdContextParams::default(),
+        )
+        .expect("init mtmd");
+        assert!(ctx.support_audio(), "the projector must accept audio");
+
+        let wav = wav(48_000, 1);
+        let default = MtmdBitmap::from_buffer(&ctx, &wav, false).expect("default");
+        let sinc = MtmdBitmap::from_buffer_with_options(
+            &ctx,
+            &wav,
+            false,
+            MtmdHelperOptions::default().with_audio_resample_sinc(true),
+        )
+        .expect("sinc");
+        assert!(default.is_audio() && sinc.is_audio());
+        assert!(!sinc.data().is_empty());
     }
 
     /// "Set transcript" followed by tokenization

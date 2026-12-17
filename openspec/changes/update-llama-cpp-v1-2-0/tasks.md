@@ -82,29 +82,31 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
   - an `#[ignore]` test on `LLAMA_TEST_MODEL` that round-trips a short prompt through tokenize and `detokenize` with an empty `Vec` ("Normal detokenization unchanged").
 
   Verify with `cargo test -p llama-cpp-2 required_len` and `cargo test --release -p llama-cpp-2 required_len`.
-- [ ] 4.3 Commit-2 checkpoint. Verify that `cargo test --features sampler,mtmd,llguidance` and `cargo clippy -vv` pass. Commit as "Update llama.cpp to v1.2.0: linked contexts and detokenize overflow".
+- [x] 4.3 Commit-2 checkpoint. Verify that `cargo test --features sampler,mtmd,llguidance` and `cargo clippy -vv` pass. Commit as "Update llama.cpp to v1.2.0: linked contexts and detokenize overflow".
 
 ## 5. Model introspection and quantization types (commit 3)
 
-- [ ] 5.1 Add `LlamaModel::n_layer_swa() -> i32`, wrapping `llama_model_n_layer_swa`, with docs next to `n_swa()`. Add `#[ignore]` tests on `LLAMA_TEST_MODEL`: "Count bounded by layer count", plus "Model without sliding-window attention" when `n_swa() == 0` for that model; otherwise assert `> 0`. Verify with `cargo test -p llama-cpp-2 -- --ignored n_layer_swa`.
-- [ ] 5.2 Add `LlamaFtype::MostlyPtq1_0` and `GgmlType::Ptq1_0`, and add both values to the "every value" lists in the `quantize.rs` tests. Check that no array or loop bound in `quantize.rs` assumes dense values below `GGML_TYPE_COUNT` (design D4). Add a "PTQ1_0 name lookup" test. Verify with `cargo test -p llama-cpp-2 quantize`, including "Sparse tensor-type range" from the existing `0..GGML_TYPE_COUNT` loop.
+- [x] 5.1 Add `LlamaModel::n_layer_swa() -> i32`, wrapping `llama_model_n_layer_swa`, with docs next to `n_swa()`. Add `#[ignore]` tests on `LLAMA_TEST_MODEL`: "Count bounded by layer count", plus "Model without sliding-window attention" when `n_swa() == 0` for that model; otherwise assert `> 0`. Verify with `cargo test -p llama-cpp-2 -- --ignored n_layer_swa`.
+- [x] 5.2 Add `LlamaFtype::MostlyPtq1_0` and `GgmlType::Ptq1_0`, and add both values to the "every value" lists in the `quantize.rs` tests. Check that no array or loop bound in `quantize.rs` assumes dense values below `GGML_TYPE_COUNT` (design D4). Add a "PTQ1_0 name lookup" test. Verify with `cargo test -p llama-cpp-2 quantize`, including "Sparse tensor-type range" from the existing `0..GGML_TYPE_COUNT` loop.
 
 ## 6. Multimodal updates, `mtmd` feature (commit 3)
 
-- [ ] 6.1 Add `MtmdGenAudioType::Reverb`, mark `MtmdGenAudioType` and `DflashVariant` `#[non_exhaustive]`, and add the `REVERB` pair to the conversion test. Add `compile_fail` doctests for exhaustive matches on both enums ("Exhaustive match needs a wildcard"), following the `lib.rs:253` pattern. Verify with `cargo test -p llama-cpp-2 --features mtmd gen_audio` and `cargo test -p llama-cpp-2 --doc --features mtmd`.
-- [ ] 6.2 Add `MtmdHelperOptions` (`#[non_exhaustive]`, `Default`, `with_audio_resample_sinc`, `pub(crate) to_raw()` starting from `mtmd_helper_init_opt_default()`) and `MtmdBitmap::from_file_with_options` / `from_buffer_with_options`. Make `from_file` and `from_buffer` delegate to them with default options. Add tests:
+- [x] 6.1 Add `MtmdGenAudioType::Reverb`, mark `MtmdGenAudioType` and `DflashVariant` `#[non_exhaustive]`, and add the `REVERB` pair to the conversion test. Add `compile_fail` doctests for exhaustive matches on both enums ("Exhaustive match needs a wildcard"), following the `lib.rs:253` pattern. Verify with `cargo test -p llama-cpp-2 --features mtmd gen_audio` and `cargo test -p llama-cpp-2 --doc --features mtmd`.
+- [x] 6.2 Add `MtmdHelperOptions` (`#[non_exhaustive]`, `Default`, `with_audio_resample_sinc`, `pub(crate) to_raw()` starting from `mtmd_helper_init_opt_default()`) and `MtmdBitmap::from_file_with_options` / `from_buffer_with_options`. Make `from_file` and `from_buffer` delegate to them with default options. Add tests:
   - a unit test that `to_raw()` of the default options equals `mtmd_helper_init_opt_default()` field by field for the fields we expose;
   - a unit test for "Options with a NUL path";
   - an `#[ignore]` test for "Default options match the plain constructors" (WAV buffer) on the vision pair, which is skipped if the projector has no audio;
   - an `#[ignore]` test for "Sinc resampling selected" on the optional `LLAMA_TEST_AUDIO_MODEL` + `LLAMA_TEST_AUDIO_MMPROJ`, added and documented in `test_env.rs`.
 
   Verify with `cargo test -p llama-cpp-2 --features mtmd options`.
-- [ ] 6.3 Update the `from_file` and `from_buffer` docs: images are decoded by Wuffs (jpg, png, gif, bmp, tga, pnm), and webp and video need ffmpeg, which this crate does not build. Add an `#[ignore]` test on `LLAMA_TEST_VISION_MODEL` + `LLAMA_TEST_MMPROJ` that builds a 4×3 P6 PNM in memory and checks the bitmap's width and height ("PNM buffer accepted"). Verify with `cargo test -p llama-cpp-2 --features mtmd -- --ignored pnm`, and check that `rg stb_image llama-cpp-2/src` finds nothing.
-- [ ] 6.4 Confirm that all new mtmd items sit behind `#[cfg(feature = "mtmd")]`. Verify that `cargo doc -p llama-cpp-2 --no-deps` without the feature shows no `MtmdHelperOptions`.
+
+  **Status:** done. Verified on Qwen3.5-0.8B + its vision-only mmproj: the unit test and `options_with_nul_path` pass. Not exercised: `default_options_match_plain_constructors` returns early (the projector has no audio input, which the spec allows), and `sinc_resampling_selected` needs the optional `LLAMA_TEST_AUDIO_MODEL` + `LLAMA_TEST_AUDIO_MMPROJ`, which are not available locally. Record both as unrun in the PR.
+- [x] 6.3 Update the `from_file` and `from_buffer` docs: images are decoded by Wuffs (jpg, png, gif, bmp, tga, pnm), and webp and video need ffmpeg, which this crate does not build. Add an `#[ignore]` test on `LLAMA_TEST_VISION_MODEL` + `LLAMA_TEST_MMPROJ` that builds a 4×3 P6 PNM in memory and checks the bitmap's width and height ("PNM buffer accepted"). Verify with `cargo test -p llama-cpp-2 --features mtmd -- --ignored pnm`, and check that `rg stb_image llama-cpp-2/src` finds nothing.
+- [x] 6.4 Confirm that all new mtmd items sit behind `#[cfg(feature = "mtmd")]`. Verify that `cargo doc -p llama-cpp-2 --no-deps` without the feature shows no `MtmdHelperOptions`.
 
 ## 7. Integration checks (commit 3)
 
-- [ ] 7.1 Run the CI commands from `.github/workflows/llama-cpp-rs-check.yml`:
+- [x] 7.1 Run the CI commands from `.github/workflows/llama-cpp-rs-check.yml`:
   - `cargo fmt --check`
   - `cargo clippy -vv`
   - `cargo build --features sampler,mtmd,llguidance -vv`
@@ -114,9 +116,16 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
   - after committing, `cargo publish --workspace --verbose --dry-run`
 
   Verify that all of them pass.
-- [ ] 7.2 Run smoke tests with local models: `simple` with `LLAMA_TEST_MODEL`, `embeddings` with `LLAMA_TEST_EMBED_MODEL`, and `mtmd` with the vision pair and a PNG image. Verify that each completes and gives output comparable to the pre-update build.
+- [x] 7.2 Run smoke tests with local models: `simple` with `LLAMA_TEST_MODEL`, `embeddings` with `LLAMA_TEST_EMBED_MODEL`, and `mtmd` with the vision pair and a PNG image. Verify that each completes and gives output comparable to the pre-update build.
 - [ ] 7.3 With every `LLAMA_TEST_*` variable set, run `cargo test --features mtmd -- --ignored`, and verify that all ignored tests pass.
-- [ ] 7.4 Run `openspec validate update-llama-cpp-v1-2-0 --strict` and commit groups 5–7 as "Update llama.cpp to v1.2.0: new APIs". Verify that validation passes and that `git rebase -x 'cargo build --workspace' HEAD~3` succeeds. In the PR description, list the breaking changes:
+
+  **Status: partly run.** With `LLAMA_TEST_MODEL` (gemma-3-270m), `LLAMA_TEST_EMBED_MODEL` (bge-small), and `LLAMA_TEST_VISION_MODEL` + `LLAMA_TEST_MMPROJ` (Qwen3.5-0.8B) set, the 40 ignored lib tests pass. Not run, because the models are unavailable here:
+  - `LLAMA_TEST_MTP_MODEL`: `speculative::tests::*` (including `mtp_from_linked_contexts`, task 4.1);
+  - `LLAMA_TEST_AUDIO_MODEL` + `LLAMA_TEST_AUDIO_MMPROJ`: `sinc_resampling_selected`;
+  - `LLAMA_TEST_SPLIT_MODEL`(+`_PART2`): `load_from_splits_live_two_part_model` (the only split model locally is 35B).
+
+  `default_options_match_plain_constructors` returns early on the vision-only projector (allowed by the spec). The literal `-- --ignored` command also forces three `ignore`-marked doc examples (`context.rs:418`, `context.rs:473`, `model.rs:537`) to compile, and they fail; they predate this change. Use `--lib` to avoid them.
+- [x] 7.4 Run `openspec validate update-llama-cpp-v1-2-0 --strict` and commit groups 5–7 as "Update llama.cpp to v1.2.0: new APIs". Verify that validation passes and that `git rebase -x 'cargo build --workspace' HEAD~3` succeeds. In the PR description, list the breaking changes:
   - `new_context_with_ctx_other` removed, migrate to `LinkedContexts`;
   - `MtpSpeculative` drop order;
   - `#[non_exhaustive]` on `MtmdGenAudioType` and `DflashVariant`;

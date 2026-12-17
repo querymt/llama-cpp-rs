@@ -65,7 +65,7 @@ impl<'model> LinkedContexts<'model> {
     /// create the draft context.
     #[allow(clippy::needless_pass_by_value, clippy::result_large_err)]
     pub fn new(
-        mut target: LlamaContext<'model>,
+        target: LlamaContext<'model>,
         _: &LlamaBackend,
         draft_model: &'model LlamaModel,
         params: LlamaContextParams,
