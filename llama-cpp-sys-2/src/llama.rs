@@ -100,6 +100,7 @@ pub const LLAMA_FTYPE_MOSTLY_NVFP4: llama_ftype = 39;
 pub const LLAMA_FTYPE_MOSTLY_Q1_0: llama_ftype = 40;
 pub const LLAMA_FTYPE_MOSTLY_Q2_0: llama_ftype = 41;
 pub const LLAMA_FTYPE_MOSTLY_F8_E4M3: llama_ftype = 42;
+pub const LLAMA_FTYPE_MOSTLY_PTQ1_0: llama_ftype = 143;
 pub const LLAMA_FTYPE_GUESSED: llama_ftype = 1024;
 pub type llama_ftype = UnsignedEnum;
 extern "C" {
@@ -522,6 +523,9 @@ extern "C" {
 }
 extern "C" {
     pub fn llama_model_n_layer_nextn(model: *const llama_model) -> i32;
+}
+extern "C" {
+    pub fn llama_model_n_layer_swa(model: *const llama_model) -> i32;
 }
 extern "C" {
     pub fn llama_model_n_head(model: *const llama_model) -> i32;

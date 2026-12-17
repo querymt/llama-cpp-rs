@@ -104,7 +104,8 @@ pub const GGML_TYPE_NVFP4: ggml_type = 40;
 pub const GGML_TYPE_Q1_0: ggml_type = 41;
 pub const GGML_TYPE_Q2_0: ggml_type = 42;
 pub const GGML_TYPE_F8_E4M3: ggml_type = 43;
-pub const GGML_TYPE_COUNT: ggml_type = 44;
+pub const GGML_TYPE_PTQ1_0: ggml_type = 143;
+pub const GGML_TYPE_COUNT: ggml_type = 144;
 pub type ggml_type = UnsignedEnum;
 pub const GGML_PREC_UNDEFINED: ggml_prec = 0;
 pub const GGML_PREC_F32: ggml_prec = 10;
@@ -145,6 +146,7 @@ pub const GGML_FTYPE_MOSTLY_NVFP4: ggml_ftype = 26;
 pub const GGML_FTYPE_MOSTLY_Q1_0: ggml_ftype = 27;
 pub const GGML_FTYPE_MOSTLY_Q2_0: ggml_ftype = 28;
 pub const GGML_FTYPE_MOSTLY_F8_E4M3: ggml_ftype = 29;
+pub const GGML_FTYPE_MOSTLY_PTQ1_0: ggml_ftype = 129;
 pub type ggml_ftype = SignedEnum;
 pub const GGML_OP_NONE: ggml_op = 0;
 pub const GGML_OP_DUP: ggml_op = 1;
@@ -523,6 +525,15 @@ extern "C" {
 }
 extern "C" {
     pub fn ggml_get_max_tensor_size(ctx: *const ggml_context) -> usize;
+}
+extern "C" {
+    pub fn ggml_set_compute_type(ctx: *mut ggml_context, type_: ggml_type);
+}
+extern "C" {
+    pub fn ggml_get_compute_type(ctx: *const ggml_context) -> ggml_type;
+}
+extern "C" {
+    pub fn ggml_set_type(tensor: *mut ggml_tensor, type_: ggml_type);
 }
 extern "C" {
     pub fn ggml_new_tensor(
@@ -2738,6 +2749,12 @@ extern "C" {
     ) -> usize;
 }
 extern "C" {
+    pub fn ggml_gallocr_new_child(parent: ggml_gallocr_t) -> ggml_gallocr_t;
+}
+extern "C" {
+    pub fn ggml_gallocr_can_reuse(galloc: ggml_gallocr_t) -> bool;
+}
+extern "C" {
     pub fn ggml_backend_alloc_ctx_tensors_from_buft_size(
         ctx: *mut ggml_context,
         buft: ggml_backend_buffer_type_t,
@@ -3361,6 +3378,20 @@ extern "C" {
         sched: ggml_backend_sched_t,
         measure_graph: *mut ggml_cgraph,
     ) -> bool;
+}
+extern "C" {
+    pub fn ggml_backend_sched_new_child(
+        parent: ggml_backend_sched_t,
+        backends: *mut ggml_backend_t,
+        bufts: *mut ggml_backend_buffer_type_t,
+        n_backends: ::std::os::raw::c_int,
+        graph_size: usize,
+        parallel: bool,
+        op_offload: bool,
+    ) -> ggml_backend_sched_t;
+}
+extern "C" {
+    pub fn ggml_backend_sched_can_reuse(sched: ggml_backend_sched_t) -> bool;
 }
 extern "C" {
     pub fn ggml_backend_sched_get_n_backends(sched: ggml_backend_sched_t) -> ::std::os::raw::c_int;

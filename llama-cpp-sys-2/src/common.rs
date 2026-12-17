@@ -133,9 +133,6 @@ extern "C" {
     ) -> llama_rs_status;
 }
 extern "C" {
-    pub fn llama_rs_string_free(ptr: *mut ::std::os::raw::c_char);
-}
-extern "C" {
     pub fn llama_rs_context_can_seq_rm(ctx: *mut llama_context) -> ::std::os::raw::c_int;
 }
 extern "C" {
@@ -152,4 +149,7 @@ extern "C" {
         data: *const u8,
         len: usize,
     ) -> llama_rs_status;
+}
+extern "C" {
+    pub fn llama_rs_string_free(ptr: *mut ::std::os::raw::c_char);
 }

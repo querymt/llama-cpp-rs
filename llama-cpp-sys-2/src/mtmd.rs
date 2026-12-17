@@ -424,6 +424,7 @@ pub const MTMD_GEN_AUDIO_TYPE_MOSHI: mtmd_gen_audio_type = 11;
 pub const MTMD_GEN_AUDIO_TYPE_KOKORO: mtmd_gen_audio_type = 12;
 pub const MTMD_GEN_AUDIO_TYPE_TINY_VOCA: mtmd_gen_audio_type = 13;
 pub const MTMD_GEN_AUDIO_TYPE_VOXCPM2: mtmd_gen_audio_type = 14;
+pub const MTMD_GEN_AUDIO_TYPE_REVERB: mtmd_gen_audio_type = 15;
 pub type mtmd_gen_audio_type = UnsignedEnum;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -558,6 +559,8 @@ pub struct mtmd_helper_video_stream_info {
     pub fps: f32,
     pub n_frames: i32,
     pub duration: f32,
+    pub stored_width: u32,
+    pub stored_height: u32,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -606,6 +609,7 @@ pub struct mtmd_helper_video_init_params {
     pub timestamp_interval_ms: i64,
     pub no_soundtrack: bool,
     pub decoder: *const mtmd_helper_video_decoder,
+    pub no_pixel_aspect: bool,
 }
 extern "C" {
     pub fn mtmd_helper_video_init_params_default() -> mtmd_helper_video_init_params;
@@ -614,6 +618,7 @@ extern "C" {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct mtmd_helper_init_opt {
     pub video_params: mtmd_helper_video_init_params,
+    pub audio_resample_sinc: bool,
 }
 extern "C" {
     pub fn mtmd_helper_init_opt_default() -> mtmd_helper_init_opt;

@@ -48,11 +48,16 @@ pub enum MtpSpeculativeError {
 ///
 /// This wrapper currently binds llama.cpp's speculative state to sequence 0.
 /// Batches passed to [`Self::process`] must therefore contain only sequence 0.
+///
+/// Drop order: `raw` is freed first by the `Drop` impl, then fields drop in declaration
+/// order, so `draft_context` drops before `target_context`. This ordering is required for
+/// linked contexts (v1.2.0+) where the draft references its target; dropping the target
+/// first would trip upstream's parent-outlives-children check.
 #[derive(Debug)]
 pub struct MtpSpeculative<'model> {
     raw: Ptr<llama_cpp_sys_2::llama_rs_mtp_speculative>,
-    target_context: LlamaContext<'model>,
     draft_context: LlamaContext<'model>,
+    target_context: LlamaContext<'model>,
     n_max: usize,
 }
 
@@ -92,8 +97,8 @@ impl<'model> MtpSpeculative<'model> {
 
         Ok(Self {
             raw,
-            target_context,
             draft_context,
+            target_context,
             n_max,
         })
     }

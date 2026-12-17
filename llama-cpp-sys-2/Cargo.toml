@@ -72,6 +72,9 @@ cuda = []
 cuda-no-vmm = ["cuda"]
 metal = []
 dynamic-link = []
+# Vulkan backend (GGML_VULKAN=ON) — builds shaderc from source at build time, which
+# downloads ~50 MB of sources (shaderc, glslang, SPIRV-Tools, SPIRV-Headers) unless
+# GGML_VULKAN_SHADERC_SOURCE_DIR points at a populated checkout. Requires CMake >= 3.22.1.
 vulkan = []
 # OpenCL backend (GGML_OPENCL=ON) — the Qualcomm-supported path for Adreno GPUs.
 # The build needs OpenCL headers + a libOpenCL.so to link; on a cross-compile

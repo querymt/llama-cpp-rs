@@ -819,6 +819,14 @@ fn main() {
 
     if cfg!(feature = "vulkan") {
         config.define("GGML_VULKAN", "ON");
+
+        // Forward local shaderc source directory to CMake, so Vulkan builds can run
+        // without network access. Requires CMake >= 3.22.1.
+        println!("cargo:rerun-if-env-changed=GGML_VULKAN_SHADERC_SOURCE_DIR");
+        if let Ok(shaderc_dir) = env::var("GGML_VULKAN_SHADERC_SOURCE_DIR") {
+            config.define("GGML_VULKAN_SHADERC_SOURCE_DIR", &shaderc_dir);
+        }
+
         match target_os {
             TargetOs::Windows(_) => {
                 let vulkan_path = env::var("VULKAN_SDK").expect(
@@ -852,23 +860,11 @@ fn main() {
                 println!("cargo:rustc-link-lib=vulkan");
             }
             TargetOs::Android => {
-                // Cross-compiling the Vulkan backend for Android needs a few things the NDK
-                // toolchain can't supply on its own, because its CMake toolchain re-roots
-                // find_package() into the NDK sysroot (so FindVulkan / find_package(SPIRV-Headers)
-                // can't discover host packages):
-                //
-                //   * Vulkan headers WITH the C++ bindings (`vulkan/vulkan.hpp`). The NDK ships
-                //     only the C headers, but ggml-vulkan is C++ — so the caller points
-                //     VULKAN_INCLUDE_DIR at a full Vulkan-Hpp header set (e.g. a `vulkan-headers`
-                //     package). It may be newer than the device loader; the loader is compatible.
-                //   * SPIRV-Headers (ggml-vulkan does `find_package(SPIRV-Headers CONFIG)` and
-                //     `#include <spirv/unified1/spirv.hpp>`). SPIRV_HEADERS_DIR points at the dir
-                //     holding SPIRV-HeadersConfig.cmake; the headers are added to the compile line
-                //     (defaulting to alongside the Vulkan headers, e.g. /usr/include).
-                //
-                // The Vulkan *loader* to link against is in the NDK sysroot (per-API
-                // libvulkan.so) and `glslc` is a host tool on PATH, so both are auto-detected.
-                // The device provides the real driver at runtime.
+                // Cross-compiling the Vulkan backend for Android needs Vulkan headers with
+                // C++ bindings (the NDK ships only the C headers). The caller points
+                // VULKAN_INCLUDE_DIR at a full Vulkan-Hpp header set. The Vulkan *loader*
+                // is in the NDK sysroot (per-API libvulkan.so); the device provides the
+                // real driver at runtime.
                 let tc = android_toolchain(&target_triple);
 
                 // Headers with the C++ bindings — the NDK lacks vulkan.hpp.
@@ -887,33 +883,6 @@ fn main() {
                         tc.sysroot, tc.arch_triple, tc.api
                     ),
                 );
-
-                // Host shader compiler for the vulkan-shaders-gen build tool.
-                let glslc = env::var("VULKAN_GLSLC")
-                    .ok()
-                    .or_else(|| {
-                        env::var_os("PATH").and_then(|paths| {
-                            env::split_paths(&paths)
-                                .map(|p| p.join("glslc"))
-                                .find(|p| p.exists())
-                                .map(|p| p.to_string_lossy().into_owned())
-                        })
-                    })
-                    .expect(
-                        "the Vulkan backend for Android requires `glslc` on PATH or VULKAN_GLSLC",
-                    );
-                config.define("Vulkan_GLSLC_EXECUTABLE", glslc);
-
-                // SPIRV-Headers: the CONFIG package plus its include dir on the compile line
-                // (the CONFIG target's interface include is not propagated under the toolchain).
-                let spirv_dir = env::var("SPIRV_HEADERS_DIR").expect(
-                    "the Vulkan backend for Android requires SPIRV_HEADERS_DIR to point at the \
-                     directory containing SPIRV-HeadersConfig.cmake",
-                );
-                config.define("SPIRV-Headers_DIR", spirv_dir);
-                let spirv_include = env::var("SPIRV_HEADERS_INCLUDE_DIR").unwrap_or(vk_include);
-                config.cflag(format!("-I{spirv_include}"));
-                config.cxxflag(format!("-I{spirv_include}"));
 
                 // Resolved from the device's libvulkan.so at load time.
                 println!("cargo:rustc-link-lib=vulkan");
@@ -1177,26 +1146,28 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=mkl_rt");
     }
 
-    // MTMD depends on the hashing functionality.
+    // MTMD depends on hashing and image decoding.
     if cfg!(feature = "mtmd") && !build_shared_libs {
-        let dir = build_dir
-            .join("build")
-            .join("vendor")
-            .join("hash")
-            .join("**");
-        let vendor_hash_libs = extract_lib_names(&dir, &target_os, false);
-        assert_eq!(
-            vendor_hash_libs.len(),
-            1,
-            "unknown vendor-hash archive found in {dir:?}: {vendor_hash_libs:?}",
-        );
+        for vendor_lib in ["hash", "wuffs"] {
+            let dir = build_dir
+                .join("build")
+                .join("vendor")
+                .join(vendor_lib)
+                .join("**");
+            let libs = extract_lib_names(&dir, &target_os, false);
+            assert_eq!(
+                libs.len(),
+                1,
+                "unknown vendor-{vendor_lib} archive found in {dir:?}: {libs:?}",
+            );
 
-        let lib = &vendor_hash_libs[0];
-        println!(
-            "cargo:rustc-link-search=native={}",
-            lib.parent().unwrap().display()
-        );
-        println!("cargo:rustc-link-lib=static={}", lib_name(lib));
+            let lib = &libs[0];
+            println!(
+                "cargo:rustc-link-search=native={}",
+                lib.parent().unwrap().display()
+            );
+            println!("cargo:rustc-link-lib=static={}", lib_name(lib));
+        }
     }
 
     // Link libraries
