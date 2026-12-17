@@ -1,5 +1,6 @@
 //! Experimental wrappers for llama.cpp speculative decoding helpers.
 
+use crate::context::linked::LinkedContexts;
 use crate::context::LlamaContext;
 use crate::llama_batch::LlamaBatch;
 use crate::ptr::Ptr;
@@ -78,11 +79,7 @@ impl<'model> MtpSpeculative<'model> {
         mut draft_context: LlamaContext<'model>,
         params: MtpSpeculativeParams,
     ) -> Result<Self, MtpSpeculativeError> {
-        if params.n_max <= 0 || params.n_min < 0 || params.n_min > params.n_max {
-            return Err(MtpSpeculativeError::InvalidParams);
-        }
-        let n_max =
-            usize::try_from(params.n_max).map_err(|_| MtpSpeculativeError::InvalidParams)?;
+        let n_max = validate_params(params)?;
 
         let raw = unsafe {
             llama_cpp_sys_2::llama_rs_mtp_speculative_init(
@@ -94,6 +91,51 @@ impl<'model> MtpSpeculative<'model> {
             )
         };
         let raw = Ptr::new(raw).ok_or(MtpSpeculativeError::InitFailed)?;
+
+        Ok(Self {
+            raw,
+            draft_context,
+            target_context,
+            n_max,
+        })
+    }
+
+    /// Create an MTP speculative helper from linked contexts.
+    ///
+    /// The contexts must already be linked via `ctx_other` (see
+    /// [`LinkedContexts`]). This constructor takes ownership of both contexts and
+    /// ensures the draft drops before the target, matching the linked-context
+    /// contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MtpSpeculativeError::InvalidParams`] if `n_min > n_max` or `n_max <= 0`.
+    /// On init failure the draft context is dropped explicitly before the target.
+    pub fn from_linked(
+        linked: LinkedContexts<'model>,
+        params: MtpSpeculativeParams,
+    ) -> Result<Self, MtpSpeculativeError> {
+        let n_max = validate_params(params)?;
+
+        let (mut draft_context, mut target_context) = linked.into_parts();
+        let raw = unsafe {
+            llama_cpp_sys_2::llama_rs_mtp_speculative_init(
+                target_context.context.as_mut_ptr(),
+                draft_context.context.as_mut_ptr(),
+                params.n_max,
+                params.n_min,
+                params.p_min,
+            )
+        };
+        let raw = match Ptr::new(raw) {
+            Some(p) => p,
+            None => {
+                // Init failed; drop draft explicitly before target.
+                drop(draft_context);
+                drop(target_context);
+                return Err(MtpSpeculativeError::InitFailed);
+            }
+        };
 
         Ok(Self {
             raw,
@@ -283,6 +325,14 @@ fn validate_batch(batch: &LlamaBatch<'_>) -> Result<(), MtpSpeculativeError> {
     Ok(())
 }
 
+/// Checks the parameters and returns `n_max` as a `usize`.
+fn validate_params(params: MtpSpeculativeParams) -> Result<usize, MtpSpeculativeError> {
+    if params.n_max <= 0 || params.n_min < 0 || params.n_min > params.n_max {
+        return Err(MtpSpeculativeError::InvalidParams);
+    }
+    usize::try_from(params.n_max).map_err(|_| MtpSpeculativeError::InvalidParams)
+}
+
 fn tokens_to_raw(tokens: &[LlamaToken]) -> Vec<llama_cpp_sys_2::llama_token> {
     tokens.iter().map(|token| token.0).collect()
 }
@@ -305,6 +355,103 @@ mod tests {
 
     fn invalid() -> MtpSpeculativeError {
         MtpSpeculativeError::Status(llama_cpp_sys_2::LLAMA_RS_STATUS_INVALID_ARGUMENT as i32)
+    }
+
+    /// "Invalid MTP parameters"
+    #[test]
+    fn invalid_params_rejected() {
+        let bad = |n_max, n_min| MtpSpeculativeParams {
+            n_max,
+            n_min,
+            p_min: 0.0,
+        };
+        assert_eq!(
+            validate_params(bad(2, 5)),
+            Err(MtpSpeculativeError::InvalidParams)
+        );
+        assert_eq!(
+            validate_params(bad(0, 0)),
+            Err(MtpSpeculativeError::InvalidParams)
+        );
+        assert_eq!(
+            validate_params(bad(3, -1)),
+            Err(MtpSpeculativeError::InvalidParams)
+        );
+        assert_eq!(validate_params(MtpSpeculativeParams::default()), Ok(3));
+    }
+
+    /// "MTP from linked contexts" and "Drop MTP helper"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MTP_MODEL"]
+    fn mtp_from_linked_contexts() {
+        use crate::context::linked::LinkedContexts;
+        use crate::context::params::{LlamaContextParams, LlamaContextType};
+        use crate::model::params::LlamaModelParams;
+        use crate::model::LlamaModel;
+        use crate::test_env;
+
+        let model = LlamaModel::load_from_file(
+            test_env::backend(),
+            &test_env::mtp_model_path(),
+            &LlamaModelParams::default().with_load_mtp(true),
+        )
+        .expect("load model with MTP tensors");
+        let params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(256))
+            .with_n_rs_seq(4);
+        let target = model
+            .new_context(test_env::backend(), params.clone())
+            .expect("target");
+        let pair = LinkedContexts::new(
+            target,
+            test_env::backend(),
+            &model,
+            params.with_context_type(LlamaContextType::Mtp),
+        )
+        .expect("linked draft");
+
+        let bad = MtpSpeculativeParams {
+            n_max: 1,
+            n_min: 2,
+            p_min: 0.0,
+        };
+        assert!(matches!(
+            MtpSpeculative::from_linked(pair, bad),
+            Err(MtpSpeculativeError::InvalidParams)
+        ));
+
+        let target = model
+            .new_context(
+                test_env::backend(),
+                LlamaContextParams::default()
+                    .with_n_ctx(std::num::NonZeroU32::new(256))
+                    .with_n_rs_seq(4),
+            )
+            .expect("target");
+        let pair = LinkedContexts::new(
+            target,
+            test_env::backend(),
+            &model,
+            LlamaContextParams::default()
+                .with_n_ctx(std::num::NonZeroU32::new(256))
+                .with_n_rs_seq(4)
+                .with_context_type(LlamaContextType::Mtp),
+        )
+        .expect("linked draft");
+        let mut spec = MtpSpeculative::from_linked(pair, MtpSpeculativeParams::default())
+            .expect("mtp from linked");
+        let tokens = model.vocab().tokenize(b"The quick brown fox", true, false);
+        let mut batch = LlamaBatch::new(tokens.len(), 1);
+        batch.add_sequence(&tokens, 0, true).unwrap();
+        spec.target_context_mut()
+            .decode(&mut batch)
+            .expect("decode");
+        spec.begin(&tokens).expect("begin");
+        spec.process(&batch).expect("process");
+        let _ = spec.draft(tokens.len() as i32, tokens[tokens.len() - 1], &tokens);
+        spec.accept(0).expect("accept");
+        // Dropping must free raw, then the draft, then the target.
+        drop(spec);
     }
 
     /// "Multi-sequence batch rejected"

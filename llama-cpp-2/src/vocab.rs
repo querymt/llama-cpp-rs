@@ -312,6 +312,10 @@ impl<'model> LlamaVocab<'model> {
     /// Detokenize a list of tokens.
     ///
     /// This is a convenience wrapper on top of [`detokenize_into`][Self::detokenize_into].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the output string would be larger than 2GB.
     pub fn detokenize(
         &self,
         tokens: &[LlamaToken],
@@ -350,6 +354,10 @@ impl<'model> LlamaVocab<'model> {
     /// let (token_string, _had_errors) = encoding_rs::UTF_8.decode_without_bom_handling(&token_bytes);
     /// print!("{token_string}");
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the output string would be larger than 2GB.
     pub fn detokenize_into(
         &self,
         tokens: &[LlamaToken],
@@ -366,8 +374,7 @@ impl<'model> LlamaVocab<'model> {
 
         let size = match result {
             result if result.is_negative() => {
-                // Cannot overflow, usize > i32, and `-written` is non-negative.
-                let required_size = (-result) as usize;
+                let required_size = required_len(result);
 
                 // If we fail the first time we resize the vector to the
                 // correct size and try again.
@@ -583,5 +590,50 @@ impl TryFrom<llama_cpp_sys_2::llama_vocab_type> for VocabType {
             llama_cpp_sys_2::LLAMA_VOCAB_TYPE_SPM => Ok(VocabType::SPM),
             unknown => Err(LlamaTokenTypeFromIntError::UnknownValue(unknown)),
         }
+    }
+}
+
+/// Compute the required buffer size from a negative result value.
+///
+/// # Panics
+///
+/// Panics if `result` is `i32::MIN` (overflow sentinel).
+fn required_len(result: i32) -> usize {
+    if result == i32::MIN {
+        panic!("output string would've been larger than 2GB");
+    }
+    result.unsigned_abs() as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::required_len;
+    use crate::test_env;
+
+    /// "Overflow sentinel"
+    #[test]
+    #[should_panic(expected = "output string would've been larger than 2GB")]
+    fn required_len_overflow_sentinel() {
+        required_len(i32::MIN);
+    }
+
+    /// "Required size reported"
+    #[test]
+    fn required_len_reports_size() {
+        assert_eq!(required_len(-17), 17);
+        assert_eq!(required_len(-i32::MAX), i32::MAX as usize);
+    }
+
+    /// "Normal detokenization unchanged"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn detokenize_round_trip() {
+        let model = test_env::load_model(&test_env::model_path());
+        let vocab = model.vocab();
+        let text = b"The quick brown fox";
+        let tokens = vocab.tokenize(text, false, false);
+        let mut out = Vec::new();
+        vocab.detokenize_into(&tokens, &mut out, false, false);
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "The quick brown fox");
     }
 }

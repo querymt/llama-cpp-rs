@@ -36,7 +36,7 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
 
   **Note:** Vulkan build verification requires a Linux machine with Vulkan SDK. Build.rs changes verified: no GLSLC/SPIRV references remain, GGML_VULKAN_SHADERC_SOURCE_DIR forwarding added. Documentation updates pending.
 - [ ] 2.3 With a static Vulkan build from 2.2, list `OUT_DIR/lib*`. If `libggml-vulkan-shaderc-combined` is present and linked through the existing glob, record that in the PR. Otherwise add an explicit static link for it. This resolves the design's Open Question. Verify that a static `vulkan` build of the `simple` example links. **Requires Vulkan SDK on Linux.**
-- [ ] 2.4 Commit-1 checkpoint. Verify that these pass:
+- [x] 2.4 Commit-1 checkpoint. Verify that these pass:
   - `cargo build --workspace`
   - `cargo build --features sampler,mtmd,llguidance`
   - `cargo test --features sampler,mtmd,llguidance`
@@ -46,14 +46,14 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
 
 ## 3. Linked draft/target contexts (commit 2)
 
-- [ ] 3.1 Add `llama-cpp-2/src/context/linked.rs` with `LinkedContexts<'model>` (fields `draft` then `target`, no `Drop` impl) and `LinkedContextsError<'model> { target, source }` implementing `std::error::Error` and `Debug`. Add:
+- [x] 3.1 Add `llama-cpp-2/src/context/linked.rs` with `LinkedContexts<'model>` (fields `draft` then `target`, no `Drop` impl) and `LinkedContextsError<'model> { target, source }` implementing `std::error::Error` and `Debug`. Add:
   - `new(target, &LlamaBackend, draft_model, params)`, `target()`, `target_mut()`, `draft()`, `draft_mut()` and `pub(crate) into_parts()`;
   - doc comments on draft-first drop, one-at-a-time access and `LLAMA_SHARE_COMPUTE_BUFFERS`;
   - a `compile_fail` doctest that holds `target_mut()` and `draft_mut()` at once ("No simultaneous mutable access").
 
   Move the raw `ctx_other` creation into a `pub(crate)` helper, and export the module from `context.rs`. Verify with `cargo test -p llama-cpp-2 --doc linked`.
-- [ ] 3.2 Remove `LlamaModel::new_context_with_ctx_other`, and add a `compile_fail` doctest that calls it ("Free-standing paired context unavailable"). Verify that `rg new_context_with_ctx_other llama-cpp-2 examples` finds only that doctest, and that `cargo test -p llama-cpp-2 --doc` passes.
-- [ ] 3.3 Add `#[ignore]` tests on `LLAMA_TEST_MODEL`, linking two contexts of the same model:
+- [x] 3.2 Remove `LlamaModel::new_context_with_ctx_other`, and add a `compile_fail` doctest that calls it ("Free-standing paired context unavailable"). Verify that `rg new_context_with_ctx_other llama-cpp-2 examples` finds only that doctest, and that `cargo test -p llama-cpp-2 --doc` passes.
+- [x] 3.3 Add `#[ignore]` tests on `LLAMA_TEST_MODEL`, linking two contexts of the same model:
   - "Create linked contexts" and "Drop linked contexts": decode a short prompt on the target, decode on the draft, then drop the pair. The process must not abort;
   - "Draft creation fails": `with_n_seq_max(LLAMA_MAX_SEQ + 1)` returns `LinkedContextsError`, and its `target` still decodes.
 
@@ -71,7 +71,9 @@ Model-backed tests are `#[ignore]` and read the `LLAMA_TEST_*` variables documen
   - an `#[ignore]` test on `LLAMA_TEST_MTP_MODEL` for "MTP from linked contexts" (begin, draft, accept), ending with a drop ("Drop MTP helper").
 
   Verify with `cargo test -p llama-cpp-2 -- --ignored speculative`.
-- [ ] 4.2 In `vocab.rs`:
+
+  **Status:** `from_linked`, `validate_params` and the unit test "Invalid MTP parameters" are done and passing. The `#[ignore]` test `mtp_from_linked_contexts` is written but NOT verified: no model with an MTP head is available locally (`Qwen3.5-0.8B` fails with a null `Mtp` draft context). Needs `LLAMA_TEST_MTP_MODEL`.
+- [x] 4.2 In `vocab.rs`:
   - factor `fn required_len(result: i32) -> usize` out of `detokenize_into`, panicking with `"output string would've been larger than 2GB"` on `i32::MIN` and using `unsigned_abs` otherwise (design D3);
   - add a `# Panics` section to the `detokenize`/`detokenize_into` docs.
 

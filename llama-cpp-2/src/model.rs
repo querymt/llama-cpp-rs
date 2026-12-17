@@ -511,24 +511,6 @@ impl LlamaModel {
     ///
     /// See [`LlamaContextLoadError`].
     #[allow(clippy::needless_pass_by_value)]
-    pub fn new_context_with_ctx_other<'a>(
-        &'a self,
-        _: &LlamaBackend,
-        params: LlamaContextParams,
-        ctx_other: &LlamaContext<'_>,
-    ) -> Result<LlamaContext<'a>, LlamaContextLoadError> {
-        let mut context_params = params.context_params;
-        // FIXME(madsmtm): Use `.as_ptr()` after:
-        // https://github.com/ggml-org/llama.cpp/pull/28316
-        context_params.ctx_other = unsafe { ctx_other.context.as_mut_ptr_unsound() };
-        // Unsoundness: See `LlamaMode::new_context`.
-        let context = unsafe {
-            llama_cpp_sys_2::llama_init_from_model(self.model.as_mut_ptr_unsound(), context_params)
-        };
-        let context = Ptr::new(context).ok_or(LlamaContextLoadError::NullReturn)?;
-
-        Ok(LlamaContext::new(context))
-    }
 
     /// Creates a new context with backend samplers attached for specific sequences.
     ///

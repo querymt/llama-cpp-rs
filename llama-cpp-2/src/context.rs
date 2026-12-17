@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub mod kv_cache;
+pub mod linked;
 pub mod params;
 pub mod session;
 
