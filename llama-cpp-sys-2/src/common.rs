@@ -60,6 +60,7 @@ pub struct llama_rs_fit_extra {
     pub paths: *const *const ::std::os::raw::c_char,
     pub n_paths: usize,
     pub shares_model: bool,
+    pub shares_compute: bool,
     pub mparams: llama_model_params,
     pub cparams: llama_context_params,
 }
@@ -77,6 +78,46 @@ extern "C" {
         log_level: ggml_log_level,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_rs_moe_cache_fit_options {
+    pub margins: *const usize,
+    pub n_margins: usize,
+    pub fit_after: bool,
+    pub verbose: bool,
+    pub keep_load_mode: bool,
+    pub keep_threads: bool,
+    pub keep_threads_batch: bool,
+    pub keep_ubatch: bool,
+    pub keep_batch: bool,
+    pub draft_kind: i32,
+    pub draft_paths: *const *const ::std::os::raw::c_char,
+    pub n_draft_paths: usize,
+    pub paired: bool,
+    pub draft_n_gpu_layers: i32,
+    pub draft_n_ubatch: u32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_rs_moe_cache_fit_result {
+    pub experts_on_cpu: bool,
+    pub moe_cache_size: usize,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub load_mode: llama_load_mode,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+}
+extern "C" {
+    pub fn llama_rs_moe_cache_fit(
+        paths: *const *const ::std::os::raw::c_char,
+        n_paths: usize,
+        mparams: *const llama_model_params,
+        cparams: *const llama_context_params,
+        options: *const llama_rs_moe_cache_fit_options,
+        result: *mut llama_rs_moe_cache_fit_result,
+    ) -> ::std::os::raw::c_int;
+}
 extern "C" {
     pub fn llama_rs_regex_check(
         pattern: *const ::std::os::raw::c_char,
@@ -85,6 +126,9 @@ extern "C" {
 }
 extern "C" {
     pub fn llama_rs_memory_breakdown_print(ctx: *const llama_context);
+}
+extern "C" {
+    pub fn llama_rs_memory_available() -> u64;
 }
 extern "C" {
     pub fn llama_rs_mtp_speculative_init(

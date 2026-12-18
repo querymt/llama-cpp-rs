@@ -1,5 +1,6 @@
 #include "wrapper_common.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -13,8 +14,11 @@
 #include "llama.cpp/common/fit.h"
 #include "llama.cpp/common/json.h"
 #include "llama.cpp/common/json-schema-to-grammar.h"
+#include "llama.cpp/common/log.h"
 #include "llama.cpp/common/speculative.h"
 #include "llama.cpp/include/llama.h"
+// Staging header of llama.cpp: C++ linkage, may break between releases.
+#include "llama.cpp/src/llama-ext.h"
 #include "wrapper_utils.h"
 
 extern "C" llama_rs_status llama_rs_json_schema_to_grammar(
@@ -162,6 +166,7 @@ extern "C" int llama_rs_fit_params(
             extra_model.mparams      = &mparams_extra;
             extra_model.cparams      = &cparams_extra;
             extra_model.shares_model = extra->shares_model;
+            extra_model.shares_compute = extra->shares_compute;
         }
 
         return static_cast<int>(common_fit_params(
@@ -176,6 +181,194 @@ extern "C" int llama_rs_fit_params(
             log_level));
     } catch (...) {
         return static_cast<int>(COMMON_PARAMS_FIT_STATUS_ERROR);
+    }
+}
+
+// Wraps llama.cpp's common_moe_cache_fit (a C++ symbol in libcommon).
+//
+// common_moe_cache_fit works on a common_params, so this builds one from the raw model and
+// context params: it is the inverse of common_model_params_to_llama and
+// common_context_params_to_llama (common/common.cpp), whose assignments it mirrors. A later
+// pin must be checked against those two functions. The mapping (common_params <- source):
+//
+//   model.path, model.shards              <- paths[0], paths[1..]
+//   devices                               <- mparams.devices, up to and including the null entry
+//   n_gpu_layers, main_gpu, split_mode,
+//   load_mode, lazy_mode, check_tensors,
+//   no_host, load_mtp                     <- the same mparams fields
+//   no_extra_bufts                        <- !mparams.use_extra_bufts
+//   tensor_split                          <- mparams.tensor_split, when not null
+//   kv_overrides, tensor_buft_overrides   <- copied with their terminator; empty when null
+//   n_ctx, n_batch, n_ubatch,
+//   n_outputs_max, n_outputs_max_per_seq,
+//   rope_scaling_type, rope_freq_base, rope_freq_scale, yarn_ext_factor, yarn_attn_factor,
+//   yarn_beta_fast, yarn_beta_slow, yarn_orig_ctx, pooling_type, attention_type,
+//   flash_attn_type, swa_full, kv_unified, cache_type_k/v (type_k/v),
+//   moe_cache_size, moe_cache_cpu_share   <- the same cparams fields
+//   n_parallel                            <- cparams.n_seq_max
+//   cpuparams.n_threads                   <- cparams.n_threads
+//   cpuparams_batch.n_threads             <- cparams.n_threads_batch
+//   embedding, no_kv_offload,
+//   no_op_offload, no_perf                <- embeddings, !offload_kqv, !op_offload, no_perf
+//   fit_params, fit_params_target,
+//   verbosity, moe_cache_fit_keep,
+//   speculative                           <- the options struct
+//
+// Not carried, on purpose: model.progress / load_progress_callback (it must not fire during the
+// measurement loads), cb_eval, the abort callback, the samplers, ctx_other, vocab_only,
+// no_alloc, ctx_type, and n_rs_seq (upstream derives it from the speculative types, so a
+// caller's own n_rs_seq on the target is not measured). cparams.n_ubatch / n_batch go through
+// unchanged; whether they count as set is decided by the keep flags below.
+extern "C" int llama_rs_moe_cache_fit(
+    const char * const * paths,
+    size_t n_paths,
+    const struct llama_model_params * mparams,
+    const struct llama_context_params * cparams,
+    const struct llama_rs_moe_cache_fit_options * options,
+    struct llama_rs_moe_cache_fit_result * result) {
+    try {
+        if (!paths || n_paths == 0 || !mparams || !cparams || !options || !result) {
+            return 1;
+        }
+        if (options->draft_kind == LLAMA_RS_MOE_CACHE_FIT_DRAFT_MODEL &&
+            (!options->draft_paths || options->n_draft_paths == 0)) {
+            return 1;
+        }
+
+        common_params params;
+
+        params.model.path = paths[0] ? paths[0] : "";
+        for (size_t i = 1; i < n_paths; ++i) {
+            params.model.shards.emplace_back(paths[i] ? paths[i] : "");
+        }
+
+        if (mparams->devices) {
+            for (ggml_backend_dev_t * d = mparams->devices; ; ++d) {
+                params.devices.push_back(*d);
+                if (*d == nullptr) {
+                    break;
+                }
+            }
+        }
+        params.n_gpu_layers  = mparams->n_gpu_layers;
+        params.main_gpu      = mparams->main_gpu;
+        params.split_mode    = mparams->split_mode;
+        params.load_mode     = mparams->load_mode;
+        params.lazy_mode     = mparams->lazy_mode;
+        params.check_tensors = mparams->check_tensors;
+        params.no_extra_bufts = !mparams->use_extra_bufts;
+        params.no_host       = mparams->no_host;
+        params.load_mtp      = mparams->load_mtp;
+        if (mparams->tensor_split) {
+            const size_t n_split = std::min<size_t>(llama_max_devices(), sizeof(params.tensor_split) / sizeof(float));
+            std::memcpy(params.tensor_split, mparams->tensor_split, n_split * sizeof(float));
+        }
+        if (mparams->kv_overrides) {
+            for (const llama_model_kv_override * o = mparams->kv_overrides; ; ++o) {
+                params.kv_overrides.push_back(*o);
+                if (o->key[0] == 0) {
+                    break;
+                }
+            }
+        }
+        if (mparams->tensor_buft_overrides) {
+            for (const llama_model_tensor_buft_override * o = mparams->tensor_buft_overrides; ; ++o) {
+                params.tensor_buft_overrides.push_back(*o);
+                if (o->pattern == nullptr) {
+                    break;
+                }
+            }
+        }
+
+        params.n_ctx                  = (int32_t) cparams->n_ctx;
+        params.n_batch                = (int32_t) cparams->n_batch;
+        params.n_ubatch               = (int32_t) cparams->n_ubatch;
+        params.n_parallel             = (int32_t) cparams->n_seq_max;
+        params.n_outputs_max          = (int32_t) cparams->n_outputs_max;
+        params.n_outputs_max_per_seq  = (int32_t) cparams->n_outputs_max_per_seq;
+        params.cpuparams.n_threads       = cparams->n_threads;
+        params.cpuparams_batch.n_threads = cparams->n_threads_batch;
+        params.embedding         = cparams->embeddings;
+        params.rope_scaling_type = cparams->rope_scaling_type;
+        params.rope_freq_base    = cparams->rope_freq_base;
+        params.rope_freq_scale   = cparams->rope_freq_scale;
+        params.yarn_ext_factor   = cparams->yarn_ext_factor;
+        params.yarn_attn_factor  = cparams->yarn_attn_factor;
+        params.yarn_beta_fast    = cparams->yarn_beta_fast;
+        params.yarn_beta_slow    = cparams->yarn_beta_slow;
+        params.yarn_orig_ctx     = (int32_t) cparams->yarn_orig_ctx;
+        params.pooling_type      = cparams->pooling_type;
+        params.attention_type    = cparams->attention_type;
+        params.flash_attn_type   = cparams->flash_attn_type;
+        params.no_kv_offload     = !cparams->offload_kqv;
+        params.no_perf           = cparams->no_perf;
+        params.no_op_offload     = !cparams->op_offload;
+        params.swa_full          = cparams->swa_full;
+        params.kv_unified        = cparams->kv_unified;
+        params.cache_type_k      = cparams->type_k;
+        params.cache_type_v      = cparams->type_v;
+        params.moe_cache_size      = cparams->moe_cache_size;
+        params.moe_cache_cpu_share = cparams->moe_cache_cpu_share;
+
+        // The fit options.
+        params.fit_params = options->fit_after;
+        params.verbosity  = options->verbose ? LOG_LEVEL_DEBUG : LOG_LEVEL_INFO;
+        if (options->n_margins > 0 && options->margins) {
+            for (size_t i = 0; i < params.fit_params_target.size(); ++i) {
+                params.fit_params_target[i] = options->margins[std::min(i, options->n_margins - 1)];
+            }
+        }
+
+        // What counts as set by the caller (design D4). The defaults are read at call time.
+        const llama_context_params cdef = llama_context_default_params();
+        auto & keep = params.moe_cache_fit_keep;
+        keep.load_mode     = options->keep_load_mode     || mparams->load_mode != LLAMA_LOAD_MODE_AUTO;
+        keep.threads       = options->keep_threads       || cparams->n_threads != cdef.n_threads;
+        keep.threads_batch = options->keep_threads_batch || cparams->n_threads_batch != cdef.n_threads_batch;
+        keep.n_ubatch      = options->keep_ubatch;
+        keep.n_batch       = options->keep_batch;
+        keep.cpu_share     = cparams->moe_cache_cpu_share != 0.0f;
+
+        // The draft (design D6). Everything else of the draft follows the target.
+        if (options->draft_kind == LLAMA_RS_MOE_CACHE_FIT_DRAFT_MTP) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        } else if (options->draft_kind == LLAMA_RS_MOE_CACHE_FIT_DRAFT_MODEL) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
+            auto & draft = params.speculative.draft;
+            draft.mparams.path = options->draft_paths[0] ? options->draft_paths[0] : "";
+            for (size_t i = 1; i < options->n_draft_paths; ++i) {
+                draft.mparams.shards.emplace_back(options->draft_paths[i] ? options->draft_paths[i] : "");
+            }
+        } else if (options->draft_kind != LLAMA_RS_MOE_CACHE_FIT_DRAFT_NONE) {
+            return 1;
+        }
+        if (options->draft_kind != LLAMA_RS_MOE_CACHE_FIT_DRAFT_NONE) {
+            params.speculative.draft.ctx_paired   = options->paired;
+            params.speculative.draft.n_gpu_layers = options->draft_n_gpu_layers;
+            params.speculative.draft.n_ubatch     = (int32_t) options->draft_n_ubatch;
+        }
+
+        const bool placement_before = !params.tensor_buft_overrides.empty() &&
+            params.tensor_buft_overrides[0].pattern != nullptr;
+
+        params.moe_cache_fit = true;
+        common_moe_cache_fit(params);
+
+        const bool placement_after = !params.tensor_buft_overrides.empty() &&
+            params.tensor_buft_overrides[0].pattern != nullptr;
+
+        result->experts_on_cpu  = !placement_before && placement_after;
+        result->moe_cache_size  = params.moe_cache_size;
+        result->n_batch         = (uint32_t) params.n_batch;
+        result->n_ubatch        = (uint32_t) params.n_ubatch;
+        result->load_mode       = params.load_mode;
+        result->n_threads       = params.cpuparams.n_threads;
+        // The same rule as common_context_params_to_llama: -1 follows n_threads.
+        result->n_threads_batch = params.cpuparams_batch.n_threads == -1 ?
+            params.cpuparams.n_threads : params.cpuparams_batch.n_threads;
+        return 0;
+    } catch (...) {
+        return 1;
     }
 }
 
@@ -208,6 +401,14 @@ extern "C" bool llama_rs_regex_check(const char * pattern, char ** out_error) {
 
 extern "C" void llama_rs_memory_breakdown_print(const struct llama_context * ctx) {
     common_memory_breakdown_print(ctx);
+}
+
+extern "C" uint64_t llama_rs_memory_available(void) {
+    try {
+        return static_cast<uint64_t>(llama_get_memory_available());
+    } catch (...) {
+        return 0;
+    }
 }
 
 struct llama_rs_mtp_speculative {

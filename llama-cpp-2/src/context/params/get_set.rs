@@ -712,6 +712,10 @@ impl LlamaContextParams {
     /// (llama.cpp's `--moe-cache-mib`, which takes MiB). `0` disables the cache, the default.
     /// The cache is split among the devices like the layers. Experimental upstream.
     ///
+    /// To have the size chosen from the free device memory, see
+    /// [`LlamaModelParams::fit_moe_cache`](crate::model::params::LlamaModelParams::fit_moe_cache)
+    /// (needs the `common` feature). A size that is not 0 when it is called is kept as it is.
+    ///
     /// ```rust
     /// # use llama_cpp_2::context::params::LlamaContextParams;
     /// let params = LlamaContextParams::default().with_moe_cache_size(1 << 30);
@@ -731,6 +735,16 @@ impl LlamaContextParams {
 
     /// Set the share of `MoE` cache misses computed on the CPU instead of uploaded, in `0.0..=1.0`
     /// (llama.cpp's `--moe-cache-cpu-share`). `0.0` uploads every miss. Experimental upstream.
+    ///
+    /// Since llama.cpp `b13435` the share can be computed within the graph, instead of in a
+    /// separate step. That happens only on CUDA, with the host experts in pinned memory (a load
+    /// mode that keeps them there, and no `no_host`), with one device, and with thread counts that
+    /// leave 2 CPUs free. Otherwise the share still works, but outside the graph.
+    ///
+    /// `fit_moe_cache` never chooses a share, because the best value depends on the machine and
+    /// llama.cpp does not measure it (see `scripts/moe-cache-tune.py` in llama.cpp). A share that
+    /// is not 0 when it is called is kept, and it lowers the thread counts under the conditions
+    /// above.
     #[must_use]
     pub fn with_moe_cache_cpu_share(mut self, share: f32) -> Self {
         self.context_params.moe_cache_cpu_share = share;

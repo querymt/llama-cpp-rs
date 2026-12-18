@@ -10,6 +10,12 @@ use std::pin::Pin;
 use std::ptr::null;
 
 pub mod kv_overrides;
+#[cfg(feature = "common")]
+mod moe_cache_fit;
+#[cfg(feature = "common")]
+pub use moe_cache_fit::{
+    MoeCacheFitDraft, MoeCacheFitError, MoeCacheFitOptions, MoeCacheFitReport, MoeCacheKeep,
+};
 
 /// Result of [`LlamaModelParams::fit_params`], containing the fitted context size.
 #[cfg(feature = "common")]
@@ -238,17 +244,78 @@ pub enum BuftOverrideError {
 
 /// An extra model measured together with the main one by [`LlamaModelParams::fit_params`], for
 /// example the MTP draft context of a model with bundled MTP tensors.
+///
+/// The struct is `#[non_exhaustive]`: build it with [`FitExtraModel::new`] and the `with_*`
+/// methods. The fields stay public for reading.
+///
+/// ```compile_fail
+/// use llama_cpp_2::model::params::{FitExtraModel, LlamaModelParams};
+/// use llama_cpp_2::context::params::LlamaContextParams;
+///
+/// let model_params = LlamaModelParams::default();
+/// let context_params = LlamaContextParams::default();
+/// // A struct literal does not compile; use `FitExtraModel::new`.
+/// let _extra = FitExtraModel {
+///     paths: &[],
+///     shares_model: false,
+///     shares_compute: false,
+///     model_params: &model_params,
+///     context_params: &context_params,
+/// };
+/// ```
 #[cfg(feature = "common")]
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct FitExtraModel<'a> {
     /// The files of the extra model. For an MTP context these are the main model's files.
     pub paths: &'a [&'a CStr],
     /// The weights are already counted in the main model (true for an MTP context).
     pub shares_model: bool,
+    /// The extra model's context is created with the main context as its `ctx_other` (a draft
+    /// created with [`LinkedContexts`](crate::context::linked::LinkedContexts)), so the two
+    /// share compute buffers. The fit then counts the larger of the two compute buffers once
+    /// instead of adding them. Sharing only happens when both contexts can share (upstream's
+    /// `llama_get_compute_shareable`); otherwise the fit counts both.
+    pub shares_compute: bool,
     /// Model params of the extra model.
     pub model_params: &'a LlamaModelParams,
     /// Context params of the extra model. They follow the main context.
     pub context_params: &'a LlamaContextParams,
+}
+
+#[cfg(feature = "common")]
+impl<'a> FitExtraModel<'a> {
+    /// An extra model that does not share the main model's weights or compute buffers.
+    #[must_use]
+    pub fn new(
+        paths: &'a [&'a CStr],
+        model_params: &'a LlamaModelParams,
+        context_params: &'a LlamaContextParams,
+    ) -> Self {
+        Self {
+            paths,
+            shares_model: false,
+            shares_compute: false,
+            model_params,
+            context_params,
+        }
+    }
+
+    /// Set whether the weights are already counted in the main model (true for an MTP context).
+    #[must_use]
+    pub fn with_shares_model(mut self, shares_model: bool) -> Self {
+        self.shares_model = shares_model;
+        self
+    }
+
+    /// Set whether the extra context is created with the main context as its `ctx_other`, so
+    /// that the two share compute buffers. Set it for a draft created with
+    /// [`LinkedContexts`](crate::context::linked::LinkedContexts).
+    #[must_use]
+    pub fn with_shares_compute(mut self, shares_compute: bool) -> Self {
+        self.shares_compute = shares_compute;
+        self
+    }
 }
 
 /// Combines the two independent `use_mmap`/`use_mlock` flags this crate's public
@@ -627,6 +694,7 @@ impl LlamaModelParams {
             paths: extra_paths.as_ptr(),
             n_paths: extra_paths.len(),
             shares_model: e.shares_model,
+            shares_compute: e.shares_compute,
             mparams: e.model_params.params,
             cparams: e.context_params.context_params,
         });
@@ -1348,17 +1416,75 @@ mod tests {
         let mut margins = vec![0usize; crate::max_devices()];
         let result = params.as_mut().fit_params(
             &[cpath.as_c_str()],
-            Some(FitExtraModel {
-                paths: &[cpath.as_c_str()],
-                shares_model: true,
-                model_params: &draft_model,
-                context_params: &draft_ctx,
-            }),
+            Some(
+                FitExtraModel::new(&[cpath.as_c_str()], &draft_model, &draft_ctx)
+                    .with_shares_model(true),
+            ),
             &mut cparams,
             &mut margins,
             512,
             llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR,
         );
         assert!(result.is_ok(), "fit with an MTP extra model: {result:?}");
+    }
+
+    #[cfg(feature = "common")]
+    #[test]
+    fn fit_extra_model_defaults_to_not_shared() {
+        use super::FitExtraModel;
+        use crate::context::params::LlamaContextParams;
+        let model = LlamaModelParams::default();
+        let ctx = LlamaContextParams::default();
+        let extra = FitExtraModel::new(&[], &model, &ctx);
+        assert!(!extra.shares_model);
+        assert!(!extra.shares_compute);
+        let extra = extra.with_shares_model(true).with_shares_compute(true);
+        assert!(extra.shares_model);
+        assert!(extra.shares_compute);
+    }
+
+    /// Live: with shared compute buffers the fit counts less memory, so it never picks a smaller
+    /// context.
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_MTP_MODEL"]
+    fn fit_extra_model_shared_compute_buffers() {
+        use super::FitExtraModel;
+        use crate::context::params::{LlamaContextParams, LlamaContextType};
+        use std::ffi::CString;
+        let _ = crate::test_env::backend();
+        let path = crate::test_env::mtp_model_path();
+        let cpath = CString::new(path.to_str().expect("utf8 path")).unwrap();
+        let draft_model = LlamaModelParams::default().with_load_mtp(true);
+        let draft_ctx = LlamaContextParams::default()
+            .with_context_type(LlamaContextType::Mtp)
+            .with_n_rs_seq(0);
+        let fit = |shares_compute: bool| {
+            let mut params = std::pin::pin!(LlamaModelParams::default().with_load_mtp(true));
+            let mut cparams = LlamaContextParams::default();
+            let mut margins = vec![0usize; crate::max_devices()];
+            params
+                .as_mut()
+                .fit_params(
+                    &[cpath.as_c_str()],
+                    Some(
+                        FitExtraModel::new(&[cpath.as_c_str()], &draft_model, &draft_ctx)
+                            .with_shares_model(true)
+                            .with_shares_compute(shares_compute),
+                    ),
+                    &mut cparams,
+                    &mut margins,
+                    512,
+                    llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR,
+                )
+                .expect("fit succeeds")
+                .n_ctx
+        };
+        let separate = fit(false);
+        let shared = fit(true);
+        assert!(
+            shared >= separate,
+            "shared compute gave n_ctx {shared}, separate gave {separate}"
+        );
     }
 }

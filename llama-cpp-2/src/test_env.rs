@@ -8,6 +8,7 @@
 //! | `LLAMA_TEST_MODEL` | a small generative chat GGUF |
 //! | `LLAMA_TEST_EMBED_MODEL` | an encoder embedding GGUF (BERT-style) |
 //! | `LLAMA_TEST_MTP_MODEL` | a GGUF with an MTP head |
+//! | `LLAMA_TEST_MOE_MODEL` | optional: a mixture-of-experts GGUF |
 //! | `LLAMA_TEST_VISION_MODEL` + `LLAMA_TEST_MMPROJ` | a vision model and its vision-only mmproj |
 //! | `LLAMA_TEST_AUDIO_MODEL` + `LLAMA_TEST_AUDIO_MMPROJ` | optional: a model and an mmproj that can take audio input |
 
@@ -39,6 +40,9 @@ pub(crate) const MODEL: &str = "LLAMA_TEST_MODEL";
 pub(crate) const EMBED_MODEL: &str = "LLAMA_TEST_EMBED_MODEL";
 /// A GGUF with an MTP head.
 pub(crate) const MTP_MODEL: &str = "LLAMA_TEST_MTP_MODEL";
+/// An optional mixture-of-experts GGUF.
+#[allow(dead_code)]
+pub(crate) const MOE_MODEL: &str = "LLAMA_TEST_MOE_MODEL";
 /// Part 1 of a two-part split GGUF.
 pub(crate) const SPLIT_MODEL: &str = "LLAMA_TEST_SPLIT_MODEL";
 /// Part 2 of the split GGUF in [`SPLIT_MODEL`].
@@ -79,6 +83,12 @@ pub(crate) fn embed_model_path() -> PathBuf {
 /// Path of the MTP test model (`LLAMA_TEST_MTP_MODEL`).
 pub(crate) fn mtp_model_path() -> PathBuf {
     require_path(MTP_MODEL)
+}
+
+/// Path of the mixture-of-experts test model (`LLAMA_TEST_MOE_MODEL`).
+#[allow(dead_code)]
+pub(crate) fn moe_model_path() -> PathBuf {
+    require_path(MOE_MODEL)
 }
 
 /// Path of the vision test model (`LLAMA_TEST_VISION_MODEL`).

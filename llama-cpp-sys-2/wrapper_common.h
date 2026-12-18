@@ -48,11 +48,13 @@ llama_rs_status llama_rs_sampler_accept(struct llama_sampler * sampler, llama_to
 
 // An extra model fitted together with the main one, as plain data. It maps to
 // common_fit_extra_model: the paths, the params of the extra model's context (and model),
-// and whether it shares the main model's weights (true for an MTP context).
+// whether it shares the main model's weights (true for an MTP context), and whether its context
+// is created with the main context as ctx_other, so that the two share compute buffers.
 struct llama_rs_fit_extra {
     const char * const * paths;
     size_t n_paths;
     bool shares_model;
+    bool shares_compute;
     struct llama_model_params mparams;
     struct llama_context_params cparams;
 };
@@ -74,12 +76,77 @@ int llama_rs_fit_params(
     const struct llama_rs_fit_extra * extra,
     enum ggml_log_level log_level);
 
+// Kinds of draft that llama_rs_moe_cache_fit measures next to the target model.
+#define LLAMA_RS_MOE_CACHE_FIT_DRAFT_NONE  0
+#define LLAMA_RS_MOE_CACHE_FIT_DRAFT_MTP   1 // an MTP context on the weights of the target
+#define LLAMA_RS_MOE_CACHE_FIT_DRAFT_MODEL 2 // a separate draft model (draft_paths)
+
+// Options of llama_rs_moe_cache_fit, as plain data.
+struct llama_rs_moe_cache_fit_options {
+    // Memory to leave free per device in bytes. n_margins == 0 keeps upstream's default (1 GiB
+    // per device). A list shorter than the device count repeats its last entry.
+    const size_t * margins;
+    size_t n_margins;
+    // Whether the layer fit (llama_rs_fit_params) follows: only matters for an unset context size
+    // with more than one sequence.
+    bool fit_after;
+    // Measurement logs at debug level instead of errors only.
+    bool verbose;
+    // Values that are kept even when they hold their default (upstream's moe_cache_fit_keep).
+    bool keep_load_mode;
+    bool keep_threads;
+    bool keep_threads_batch;
+    bool keep_ubatch;
+    bool keep_batch;
+    // LLAMA_RS_MOE_CACHE_FIT_DRAFT_*. draft_paths / n_draft_paths are read for _MODEL only.
+    int32_t draft_kind;
+    const char * const * draft_paths;
+    size_t n_draft_paths;
+    // The draft context is created with the target context as its ctx_other.
+    bool paired;
+    // Draft model: layers on the devices (-1 = default) and ubatch (0 = the target's).
+    int32_t draft_n_gpu_layers;
+    uint32_t draft_n_ubatch;
+};
+
+// What llama_rs_moe_cache_fit chose. On status 0 every field is set, also when nothing changed
+// (then the fields hold the values that went in).
+struct llama_rs_moe_cache_fit_result {
+    // The experts were put in host memory (tensor_buft_overrides[0] went from empty to set). The
+    // caller adds the expert override itself.
+    bool experts_on_cpu;
+    size_t moe_cache_size;
+    uint32_t n_batch;
+    uint32_t n_ubatch;
+    enum llama_load_mode load_mode;
+    int32_t n_threads;
+    int32_t n_threads_batch;
+};
+
+// Picks the MoE cache arguments that the caller did not set (wraps llama.cpp's
+// common_moe_cache_fit). `paths` lists every file of the target model, in load order.
+// `mparams` and `cparams` are read only; the choices go to `result`. Reasons for "nothing
+// changed" go to stderr through llama.cpp's own log. Returns 0 = ran, 1 = bad arguments or an
+// exception. This function swaps no logger, but the measurement inside does: hold the crate's
+// logger lock around it.
+int llama_rs_moe_cache_fit(
+    const char * const * paths,
+    size_t n_paths,
+    const struct llama_model_params * mparams,
+    const struct llama_context_params * cparams,
+    const struct llama_rs_moe_cache_fit_options * options,
+    struct llama_rs_moe_cache_fit_result * result);
+
 // Checks that `pattern` compiles as a std::regex (ECMAScript), the dialect llama.cpp uses for
 // tensor buffer type overrides. Returns true when it compiles. Otherwise returns false and, when
 // `out_error` is not NULL, stores a message there, to be released with llama_rs_string_free.
 bool llama_rs_regex_check(const char * pattern, char ** out_error);
 
 void llama_rs_memory_breakdown_print(const struct llama_context * ctx);
+
+// RAM that the system can give without swapping, in bytes (llama_get_memory_available in
+// src/llama-ext.h): MemAvailable, or less under a cgroup memory limit. 0 when unknown.
+uint64_t llama_rs_memory_available(void);
 
 struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
     struct llama_context * ctx_tgt,

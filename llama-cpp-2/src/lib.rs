@@ -451,6 +451,33 @@ pub fn mlock_supported() -> bool {
     unsafe { llama_cpp_sys_2::llama_supports_mlock() }
 }
 
+/// The RAM, in bytes, that the system can give to a program without swapping.
+///
+/// This is `MemAvailable` on Linux, lowered to what is left under the cgroup memory limit when
+/// the process runs in a container with one. Returns `None` when llama.cpp cannot tell on this
+/// platform.
+///
+/// llama.cpp reads this through its `src/llama-ext.h` staging header, which may change between
+/// releases.
+///
+/// ```
+/// # use llama_cpp_2::memory_available;
+/// if let Some(bytes) = memory_available() {
+///     println!("{bytes} bytes of RAM available");
+/// }
+/// ```
+#[cfg(feature = "common")]
+#[must_use]
+pub fn memory_available() -> Option<u64> {
+    memory_available_from_raw(unsafe { llama_cpp_sys_2::llama_rs_memory_available() })
+}
+
+/// Maps llama.cpp's "0 means unknown" to `None`.
+#[cfg(feature = "common")]
+fn memory_available_from_raw(raw: u64) -> Option<u64> {
+    (raw != 0).then_some(raw)
+}
+
 /// Convert a JSON schema string into a llama.cpp grammar string.
 #[cfg(feature = "common")]
 pub fn json_schema_to_grammar(schema_json: &str) -> Result<String> {
@@ -480,7 +507,20 @@ pub fn json_schema_to_grammar(schema_json: &str) -> Result<String> {
 
 #[cfg(all(test, feature = "common"))]
 mod tests {
-    use super::json_schema_to_grammar;
+    use super::{json_schema_to_grammar, memory_available, memory_available_from_raw};
+
+    #[test]
+    fn memory_available_zero_is_none() {
+        assert_eq!(memory_available_from_raw(0), None);
+        assert_eq!(memory_available_from_raw(4096), Some(4096));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn memory_available_is_known_on_the_host() {
+        let bytes = memory_available().expect("memory is known on Linux and macOS");
+        assert!(bytes > 0);
+    }
 
     #[test]
     fn json_schema_string_api_returns_grammar() {
