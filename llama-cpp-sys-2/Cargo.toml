@@ -80,6 +80,10 @@ vulkan = []
 # The build needs OpenCL headers + a libOpenCL.so to link; on a cross-compile
 # (e.g. Android) point CMake at them via the OPENCL_INCLUDE_DIR / OPENCL_LIBRARY
 # env vars (build.rs forwards them), since FindOpenCL can't locate an SDK.
+# Since llama.cpp b13435, Android arm64 (and Windows arm64) builds download
+# Qualcomm's Adreno binary kernel library at build time from
+# softwarecenter.qualcomm.com; a failed download is not fatal. Set
+# GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF (forwarded by build.rs) to skip it.
 opencl = []
 # Build the BLAS backend with Intel MKL (x86_64-only; requires MKLROOT set).
 mkl = []

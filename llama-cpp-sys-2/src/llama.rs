@@ -319,6 +319,13 @@ pub struct llama_model_imatrix_data {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_model_probe_data {
+    pub name: *const ::std::os::raw::c_char,
+    pub type_: ggml_type,
+    pub dkl: f64,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_model_quantize_params {
     pub nthread: i32,
     pub ftype: llama_ftype,
@@ -344,6 +351,7 @@ pub struct llama_model_quantize_params {
     pub target_exclude: *const ggml_type,
     pub abort_callback: ggml_abort_callback,
     pub abort_callback_data: *mut ::std::os::raw::c_void,
+    pub dkl_probes: *const llama_model_probe_data,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]

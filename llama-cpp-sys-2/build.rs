@@ -924,6 +924,16 @@ fn main() {
             config.define("OpenCL_LIBRARY", library);
         }
 
+        // Since llama.cpp b13435, ggml-opencl/CMakeLists.txt downloads Qualcomm's
+        // Adreno binary kernel library at configure time for Android arm64 (and
+        // Windows arm64). A failed download is not fatal, but offline builds can
+        // turn it off by setting GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF. When
+        // unset, the option is not passed and the upstream default (ON) applies.
+        println!("cargo:rerun-if-env-changed=GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH");
+        if let Ok(fetch) = env::var("GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH") {
+            config.define("GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH", fetch);
+        }
+
         // The backend embeds its kernels at build time with a Python helper
         // (`find_package(Python3 REQUIRED)`); allow pinning the interpreter so a
         // cross-build doesn't pick a broken stub `python3` (e.g. the Windows
