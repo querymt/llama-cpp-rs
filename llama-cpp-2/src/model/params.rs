@@ -353,6 +353,8 @@ impl Debug for LlamaModelParams {
             .field("use_mlock", &self.use_mlock())
             .field("load_mode", &self.load_mode())
             .field("lazy_mode", &self.lazy_mode())
+            .field("use_extra_bufts", &self.use_extra_bufts())
+            .field("check_tensors", &self.check_tensors())
             .field("split_mode", &self.split_mode())
             .field("devices", &self.devices)
             .field("kv_overrides", &"vec of kv_overrides")
@@ -846,6 +848,62 @@ impl LlamaModelParams {
         self
     }
 
+    /// Whether extra buffer types are used (llama.cpp's inverse of `--no-extra-bufts`).
+    ///
+    /// Extra buffer types let llama.cpp repack weights for faster CPU kernels. On by default.
+    /// Repacked weights cannot be read back, so the `MoE` cache does not cache their layers.
+    ///
+    /// ```
+    /// # use llama_cpp_2::model::params::LlamaModelParams;
+    /// assert!(LlamaModelParams::default().use_extra_bufts());
+    /// ```
+    #[must_use]
+    pub fn use_extra_bufts(&self) -> bool {
+        self.params.use_extra_bufts
+    }
+
+    /// Sets whether extra buffer types are used (used for weight repacking).
+    ///
+    /// Repacked weights cannot be read back, so the `MoE` cache does not cache their layers.
+    /// Turn this off for a model whose experts should be cached.
+    ///
+    /// ```
+    /// # use llama_cpp_2::model::params::LlamaModelParams;
+    /// let params = LlamaModelParams::default().with_use_extra_bufts(false);
+    /// assert!(!params.use_extra_bufts());
+    /// ```
+    #[must_use]
+    pub fn with_use_extra_bufts(mut self, use_extra_bufts: bool) -> Self {
+        self.params.use_extra_bufts = use_extra_bufts;
+        self
+    }
+
+    /// Whether the tensor data is validated when the model loads (llama.cpp's
+    /// `--check-tensors`). Off by default; turning it on makes the load slower.
+    ///
+    /// ```
+    /// # use llama_cpp_2::model::params::LlamaModelParams;
+    /// assert!(!LlamaModelParams::default().check_tensors());
+    /// ```
+    #[must_use]
+    pub fn check_tensors(&self) -> bool {
+        self.params.check_tensors
+    }
+
+    /// Sets whether the tensor data is validated when the model loads (llama.cpp's
+    /// `--check-tensors`). A model with invalid tensor data then fails to load.
+    ///
+    /// ```
+    /// # use llama_cpp_2::model::params::LlamaModelParams;
+    /// let params = LlamaModelParams::default().with_check_tensors(true);
+    /// assert!(params.check_tensors());
+    /// ```
+    #[must_use]
+    pub fn with_check_tensors(mut self, check_tensors: bool) -> Self {
+        self.params.check_tensors = check_tensors;
+        self
+    }
+
     /// get the split mode
     ///
     /// # Errors
@@ -1105,6 +1163,56 @@ mod tests {
     use super::{LlamaLazyMode, LlamaLoadMode, LlamaModelParams, LlamaSplitMode};
     use crate::buffer_type::BufferType;
     use std::pin::pin;
+
+    #[test]
+    fn use_extra_bufts_default_equals_upstream() {
+        let raw = unsafe { llama_cpp_sys_2::llama_model_default_params() };
+        let params = LlamaModelParams::default();
+        assert_eq!(params.use_extra_bufts(), raw.use_extra_bufts);
+        assert!(params.use_extra_bufts());
+    }
+
+    #[test]
+    fn use_extra_bufts_setter_is_reflected_in_getter() {
+        let params = LlamaModelParams::default().with_use_extra_bufts(false);
+        assert!(!params.use_extra_bufts());
+        assert!(!params.params.use_extra_bufts);
+        assert!(params.with_use_extra_bufts(true).use_extra_bufts());
+    }
+
+    #[test]
+    fn check_tensors_default_equals_upstream() {
+        let raw = unsafe { llama_cpp_sys_2::llama_model_default_params() };
+        let params = LlamaModelParams::default();
+        assert_eq!(params.check_tensors(), raw.check_tensors);
+        assert!(!params.check_tensors());
+    }
+
+    #[test]
+    fn check_tensors_setter_is_reflected_in_getter() {
+        let params = LlamaModelParams::default().with_check_tensors(true);
+        assert!(params.check_tensors());
+        assert!(params.params.check_tensors);
+        assert!(!params.with_check_tensors(false).check_tensors());
+    }
+
+    #[test]
+    fn debug_output_has_extra_bufts_and_check_tensors() {
+        let text = format!("{:?}", LlamaModelParams::default());
+        assert!(text.contains("use_extra_bufts: true"), "{text}");
+        assert!(text.contains("check_tensors: false"), "{text}");
+    }
+
+    /// Live: a valid model loads with tensor validation on.
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_MODEL"]
+    fn check_tensors_valid_model_loads_with_validation() {
+        let backend = crate::test_env::backend();
+        let path = crate::test_env::model_path();
+        let params = LlamaModelParams::default().with_check_tensors(true);
+        let model = crate::model::LlamaModel::load_from_file(backend, &path, &params);
+        assert!(model.is_ok(), "{:?}", model.err());
+    }
 
     #[test]
     fn no_host_defaults_to_the_llama_cpp_default_and_round_trips() {

@@ -657,6 +657,28 @@ impl Debug for SeqState {
     }
 }
 
+#[cfg(feature = "common")]
+impl LlamaContext<'_> {
+    /// The compatibility id of this context's sequence states.
+    ///
+    /// The id covers the sequence-state layout (the cache layers, the number of recurrent-state
+    /// snapshots per sequence) and the position-encoding (`RoPE`) settings of the context. It does
+    /// not depend on the tokens in the context. Compare the id of the context that saved a
+    /// sequence state with the id of the context that is about to load it, before calling
+    /// [`state_seq_set`](Self::state_seq_set) or
+    /// [`state_seq_load_file`](Self::state_seq_load_file).
+    ///
+    /// Equal ids do not prove that the states match: the model weights and the adapters are not
+    /// part of the id, so the caller must check those separately.
+    ///
+    /// llama.cpp reads this through its `src/llama-ext.h` staging header, which may change
+    /// between releases.
+    #[must_use]
+    pub fn state_seq_compat_id(&self) -> u64 {
+        unsafe { llama_cpp_sys_2::llama_rs_state_seq_compat_id(self.context.as_ptr()) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::context::params::LlamaContextParams;
@@ -824,5 +846,48 @@ mod tests {
         let mut b = context(&s.model);
         let read = unsafe { b.set_state_data(&truncated) };
         assert_eq!(read, 0);
+    }
+
+    /// "Same model and parameters"
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_MODEL"]
+    fn compat_id_same_model_and_parameters() {
+        let model = test_env::load_model(&test_env::model_path());
+        let a = context(&model);
+        let b = context(&model);
+        assert_eq!(a.state_seq_compat_id(), b.state_seq_compat_id());
+    }
+
+    /// "Independent of tokens"
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_MODEL"]
+    fn compat_id_independent_of_tokens() {
+        let model = test_env::load_model(&test_env::model_path());
+        let mut ctx = context(&model);
+        let before = ctx.state_seq_compat_id();
+        decode_tokens(&mut ctx, &prompt_tokens(&model), 0);
+        assert_eq!(ctx.state_seq_compat_id(), before);
+    }
+
+    /// "Different layout"
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_MODEL"]
+    fn compat_id_different_layout() {
+        let model = test_env::load_model(&test_env::model_path());
+        let with = |n_rs_seq: u32| {
+            model
+                .new_context(
+                    test_env::backend(),
+                    LlamaContextParams::default()
+                        .with_n_ctx(std::num::NonZeroU32::new(256))
+                        .with_n_rs_seq(n_rs_seq),
+                )
+                .expect("context")
+                .state_seq_compat_id()
+        };
+        assert_ne!(with(0), with(1));
     }
 }

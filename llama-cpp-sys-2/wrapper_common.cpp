@@ -411,6 +411,28 @@ extern "C" uint64_t llama_rs_memory_available(void) {
     }
 }
 
+extern "C" uint64_t llama_rs_state_seq_compat_id(const struct llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    try {
+        return llama_state_seq_compat_id(ctx);
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" uint64_t llama_rs_model_lazy_size(const struct llama_model * model) {
+    if (!model) {
+        return 0;
+    }
+    try {
+        return static_cast<uint64_t>(llama_model_lazy_size(model));
+    } catch (...) {
+        return 0;
+    }
+}
+
 struct llama_rs_mtp_speculative {
     common_params_speculative params;
     common_speculative * spec = nullptr;

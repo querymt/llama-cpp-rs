@@ -145,6 +145,63 @@ impl LlamaContextParams {
         self.context_params.n_rs_seq
     }
 
+    /// Set the maximum number of outputs (rows of logits or embeddings) in one ubatch.
+    ///
+    /// `0`, the default, means `n_batch`: every token of a batch can have an output. A smaller
+    /// limit lets llama.cpp reserve smaller output buffers.
+    ///
+    /// ```rust
+    /// # use llama_cpp_2::context::params::LlamaContextParams;
+    /// let params = LlamaContextParams::default().with_n_outputs_max(64);
+    /// assert_eq!(params.n_outputs_max(), 64);
+    /// ```
+    #[must_use]
+    pub fn with_n_outputs_max(mut self, n_outputs_max: u32) -> Self {
+        self.context_params.n_outputs_max = n_outputs_max;
+        self
+    }
+
+    /// Get the maximum number of outputs in one ubatch. `0` means `n_batch`.
+    ///
+    /// ```rust
+    /// # use llama_cpp_2::context::params::LlamaContextParams;
+    /// let params = LlamaContextParams::default();
+    /// assert_eq!(params.n_outputs_max(), 0);
+    /// ```
+    #[must_use]
+    pub fn n_outputs_max(&self) -> u32 {
+        self.context_params.n_outputs_max
+    }
+
+    /// Set the maximum number of outputs per sequence in one ubatch.
+    ///
+    /// The default is `1`. `0` means the value of [`n_outputs_max`](Self::n_outputs_max). Backend
+    /// samplers reserve their buffers by this number.
+    ///
+    /// ```rust
+    /// # use llama_cpp_2::context::params::LlamaContextParams;
+    /// let params = LlamaContextParams::default().with_n_outputs_max_per_seq(4);
+    /// assert_eq!(params.n_outputs_max_per_seq(), 4);
+    /// ```
+    #[must_use]
+    pub fn with_n_outputs_max_per_seq(mut self, n_outputs_max_per_seq: u32) -> Self {
+        self.context_params.n_outputs_max_per_seq = n_outputs_max_per_seq;
+        self
+    }
+
+    /// Get the maximum number of outputs per sequence. The default is `1`; `0` means
+    /// [`n_outputs_max`](Self::n_outputs_max).
+    ///
+    /// ```rust
+    /// # use llama_cpp_2::context::params::LlamaContextParams;
+    /// let params = LlamaContextParams::default();
+    /// assert_eq!(params.n_outputs_max_per_seq(), 1);
+    /// ```
+    #[must_use]
+    pub fn n_outputs_max_per_seq(&self) -> u32 {
+        self.context_params.n_outputs_max_per_seq
+    }
+
     /// Set the llama.cpp context type.
     #[must_use]
     pub fn with_context_type(mut self, context_type: LlamaContextType) -> Self {
@@ -780,5 +837,52 @@ mod moe_cache_tests {
         let params = params.with_moe_cache_size(0);
         assert_eq!(params.moe_cache_size(), 0);
         assert_eq!(params.moe_cache_cpu_share(), 0.25);
+    }
+}
+
+#[cfg(test)]
+mod n_outputs_max_tests {
+    use super::LlamaContextParams;
+
+    #[test]
+    fn n_outputs_max_defaults_equal_upstream() {
+        let raw = unsafe { llama_cpp_sys_2::llama_context_default_params() };
+        let params = LlamaContextParams::default();
+        assert_eq!(params.n_outputs_max(), raw.n_outputs_max);
+        assert_eq!(params.n_outputs_max_per_seq(), raw.n_outputs_max_per_seq);
+    }
+
+    #[test]
+    fn n_outputs_max_setters_are_reflected_in_getters() {
+        let params = LlamaContextParams::default()
+            .with_n_outputs_max(64)
+            .with_n_outputs_max_per_seq(4);
+        assert_eq!(params.n_outputs_max(), 64);
+        assert_eq!(params.n_outputs_max_per_seq(), 4);
+        assert_eq!(params.context_params.n_outputs_max, 64);
+        assert_eq!(params.context_params.n_outputs_max_per_seq, 4);
+        let params = params.with_n_outputs_max(0).with_n_outputs_max_per_seq(0);
+        assert_eq!(params.n_outputs_max(), 0);
+        assert_eq!(params.n_outputs_max_per_seq(), 0);
+    }
+
+    /// Live: a context with the limits set is created and decodes.
+    #[test]
+    #[ignore = "live: needs LLAMA_TEST_MODEL"]
+    fn n_outputs_max_context_created_with_limits() {
+        use crate::llama_batch::LlamaBatch;
+        let backend = crate::test_env::backend();
+        let model = crate::test_env::load_model(&crate::test_env::model_path());
+        let params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(256))
+            .with_n_outputs_max(8)
+            .with_n_outputs_max_per_seq(2);
+        let mut ctx = model
+            .new_context(backend, params)
+            .expect("context is created with the limits");
+        let tokens = model.vocab().tokenize(b"Hello there", true, false);
+        let mut batch = LlamaBatch::new(tokens.len(), 1);
+        batch.add_sequence(&tokens, 0, false).expect("batch fills");
+        ctx.decode(&mut batch).expect("decode with the limits");
     }
 }

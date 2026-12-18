@@ -216,6 +216,21 @@ impl LlamaModel {
         unsafe { llama_cpp_sys_2::llama_model_size(self.model.as_ptr()) }
     }
 
+    /// Returns the bytes of the host tensors that are read on demand from the mapped file instead
+    /// of being loaded (llama.cpp's lazy mode), as the vendored release computes it.
+    ///
+    /// This is a part of [`size`](Self::size), so it is never larger. It is 0 for a model that
+    /// has no such tensors, for example one that is loaded with
+    /// [`LlamaLazyMode::Off`](crate::model::params::LlamaLazyMode::Off).
+    ///
+    /// llama.cpp reads this through its `src/llama-ext.h` staging header, which may change
+    /// between releases.
+    #[cfg(feature = "common")]
+    #[must_use]
+    pub fn lazy_size(&self) -> u64 {
+        unsafe { llama_cpp_sys_2::llama_rs_model_lazy_size(self.model.as_ptr()) }
+    }
+
     /// Returns the number of parameters in the model.
     pub fn n_params(&self) -> u64 {
         unsafe { llama_cpp_sys_2::llama_model_n_params(self.model.as_ptr()) }
@@ -927,5 +942,29 @@ mod tests {
             )
             .expect("fit succeeds for a small model");
         assert!(result.n_ctx > 0);
+    }
+
+    /// "Model without on-demand tensors"
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn lazy_size_model_without_on_demand_tensors() {
+        use crate::model::params::{LlamaLazyMode, LlamaModelParams};
+        let model = LlamaModel::load_from_file(
+            test_env::backend(),
+            test_env::model_path(),
+            &LlamaModelParams::default().with_lazy_mode(LlamaLazyMode::Off),
+        )
+        .expect("model loads");
+        assert_eq!(model.lazy_size(), 0);
+    }
+
+    /// "Bounded by model size"
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn lazy_size_bounded_by_model_size() {
+        let model = test_env::load_model(&test_env::model_path());
+        assert!(model.lazy_size() <= model.size());
     }
 }

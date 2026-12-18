@@ -131,6 +131,12 @@ extern "C" {
     pub fn llama_rs_memory_available() -> u64;
 }
 extern "C" {
+    pub fn llama_rs_state_seq_compat_id(ctx: *const llama_context) -> u64;
+}
+extern "C" {
+    pub fn llama_rs_model_lazy_size(model: *const llama_model) -> u64;
+}
+extern "C" {
     pub fn llama_rs_mtp_speculative_init(
         ctx_tgt: *mut llama_context,
         ctx_dft: *mut llama_context,

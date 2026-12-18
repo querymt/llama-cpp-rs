@@ -148,6 +148,15 @@ void llama_rs_memory_breakdown_print(const struct llama_context * ctx);
 // src/llama-ext.h): MemAvailable, or less under a cgroup memory limit. 0 when unknown.
 uint64_t llama_rs_memory_available(void);
 
+// Compatibility id of the sequence state of a context (llama_state_seq_compat_id in
+// src/llama-ext.h): the sequence-state layout and the RoPE settings, not the tokens. The model
+// weights and adapters are not part of it. 0 when `ctx` is NULL or on an exception.
+uint64_t llama_rs_state_seq_compat_id(const struct llama_context * ctx);
+
+// Bytes of the host tensors of `model` that are read on demand from the mapped file
+// (llama_model_lazy_size in src/llama-ext.h). 0 when `model` is NULL or on an exception.
+uint64_t llama_rs_model_lazy_size(const struct llama_model * model);
+
 struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
     struct llama_context * ctx_tgt,
     struct llama_context * ctx_dft,

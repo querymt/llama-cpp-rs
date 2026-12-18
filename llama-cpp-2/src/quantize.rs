@@ -330,6 +330,57 @@ impl QuantizeTensorData {
     }
 }
 
+/// A measured delta-KL row: how much quantizing tensor `name` to type `ty` changes the output
+/// distribution, as a KL divergence.
+///
+/// The rows are used only with a target bpw or a target size
+/// ([`QuantizeParams::with_target_bpw`], [`QuantizeParams::with_target_size`]): the search scores
+/// the types of a tensor with them. They come from an importance-matrix run that measured them
+/// (`llama-imatrix --dkl-probe`). This crate takes the rows as values; it does not read them from
+/// an imatrix file.
+///
+/// llama.cpp rejects two rows with the same name and type, and a type that is out of range;
+/// [`model_quantize`] then returns [`QuantizeError::Failed`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DklProbe {
+    name: CString,
+    ty: GgmlType,
+    dkl: f64,
+}
+
+impl DklProbe {
+    /// Creates a probe row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuantizeError::NulError`] if `name` contains a NUL byte.
+    pub fn new(name: &str, ty: GgmlType, dkl: f64) -> Result<Self, QuantizeError> {
+        Ok(Self {
+            name: CString::new(name)?,
+            ty,
+            dkl,
+        })
+    }
+
+    /// The tensor name.
+    #[must_use]
+    pub fn name(&self) -> &CStr {
+        &self.name
+    }
+
+    /// The tensor type the row was measured for.
+    #[must_use]
+    pub fn ty(&self) -> GgmlType {
+        self.ty
+    }
+
+    /// The measured delta-KL value.
+    #[must_use]
+    pub fn dkl(&self) -> f64 {
+        self.dkl
+    }
+}
+
 /// How the target-bits-per-weight search is checkpointed.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum QuantizeStateFile {
@@ -395,6 +446,7 @@ pub struct QuantizeParams {
     imatrix: Vec<QuantizeTensorData>,
     activations: Vec<QuantizeTensorData>,
     statistics: Vec<QuantizeTensorData>,
+    dkl_probes: Vec<DklProbe>,
     stats_schema: Vec<CString>,
     kv_overrides: Vec<(CString, ParamOverrideValue)>,
     tensor_type_overrides: Vec<(CString, GgmlType)>,
@@ -429,6 +481,7 @@ impl Default for QuantizeParams {
             imatrix: Vec::new(),
             activations: Vec::new(),
             statistics: Vec::new(),
+            dkl_probes: Vec::new(),
             stats_schema: Vec::new(),
             kv_overrides: Vec::new(),
             tensor_type_overrides: Vec::new(),
@@ -569,6 +622,22 @@ impl QuantizeParams {
     #[must_use]
     pub fn statistics(&self) -> &[QuantizeTensorData] {
         &self.statistics
+    }
+
+    /// Sets the measured delta-KL probe rows. An empty collection means "no probe rows".
+    ///
+    /// The rows are used only with a target bpw or a target size; see [`DklProbe`] for where they
+    /// come from.
+    #[must_use]
+    pub fn with_dkl_probes(mut self, probes: impl IntoIterator<Item = DklProbe>) -> Self {
+        self.dkl_probes = probes.into_iter().collect();
+        self
+    }
+
+    /// The measured delta-KL probe rows.
+    #[must_use]
+    pub fn dkl_probes(&self) -> &[DklProbe] {
+        &self.dkl_probes
     }
 
     /// Sets the statistics schema names. An empty collection means "no schema".
@@ -747,6 +816,7 @@ pub(crate) struct RawQuantizeParams<'p> {
     _imatrix: Vec<llama_cpp_sys_2::llama_model_imatrix_data>,
     _activations: Vec<llama_cpp_sys_2::llama_model_imatrix_data>,
     _statistics: Vec<llama_cpp_sys_2::llama_model_imatrix_data>,
+    _dkl_probes: Vec<llama_cpp_sys_2::llama_model_probe_data>,
     _stats_schema: Vec<*const c_char>,
     _kv_overrides: Vec<llama_cpp_sys_2::llama_model_kv_override>,
     _tt_overrides: Vec<llama_cpp_sys_2::llama_model_tensor_override>,
@@ -792,6 +862,26 @@ impl<'p> RawQuantizeParams<'p> {
         let imatrix = imatrix_array(&source.imatrix);
         let activations = imatrix_array(&source.activations);
         let statistics = imatrix_array(&source.statistics);
+
+        // sentinel: an entry without a name
+        let dkl_probes: Vec<sys::llama_model_probe_data> = if source.dkl_probes.is_empty() {
+            Vec::new()
+        } else {
+            source
+                .dkl_probes
+                .iter()
+                .map(|probe| sys::llama_model_probe_data {
+                    name: probe.name.as_ptr(),
+                    type_: sys::ggml_type::from(probe.ty),
+                    dkl: probe.dkl,
+                })
+                .chain(std::iter::once(sys::llama_model_probe_data {
+                    name: std::ptr::null(),
+                    type_: 0,
+                    dkl: 0.0,
+                }))
+                .collect()
+        };
 
         // sentinel: a null pointer
         let stats_schema: Vec<*const c_char> = if source.stats_schema.is_empty() {
@@ -900,6 +990,7 @@ impl<'p> RawQuantizeParams<'p> {
         params.imatrix = array_ptr(&imatrix);
         params.activations = array_ptr(&activations);
         params.statistics = array_ptr(&statistics);
+        params.dkl_probes = array_ptr(&dkl_probes);
         params.stats_schema = array_ptr(&stats_schema);
         params.kv_overrides = array_ptr(&kv_overrides);
         params.tt_overrides = array_ptr(&tt_overrides);
@@ -923,6 +1014,7 @@ impl<'p> RawQuantizeParams<'p> {
             _imatrix: imatrix,
             _activations: activations,
             _statistics: statistics,
+            _dkl_probes: dkl_probes,
             _stats_schema: stats_schema,
             _kv_overrides: kv_overrides,
             _tt_overrides: tt_overrides,
@@ -1519,6 +1611,80 @@ mod tests {
             .with_ftype(LlamaFtype::MostlyQ4_0)
             .with_allow_requantize(true)
             .with_abort_callback(|| panic!("callback panics"));
+        assert_eq!(
+            model_quantize(&input, &output, &params),
+            Err(QuantizeError::Failed)
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    /// "Rows passed to the vendored library"
+    #[test]
+    fn dkl_probe_rows_are_passed_to_the_vendored_library() {
+        let params = QuantizeParams::default().with_dkl_probes([
+            DklProbe::new("blk.0.attn_q.weight", GgmlType::Q4K, 0.25).unwrap(),
+            DklProbe::new("blk.1.ffn_up.weight", GgmlType::Q6K, 0.5).unwrap(),
+        ]);
+        assert_eq!(params.dkl_probes().len(), 2);
+        let raw = RawQuantizeParams::new(&params);
+        let ptr = raw.as_raw().dkl_probes;
+        assert!(!ptr.is_null());
+        let rows = unsafe { std::slice::from_raw_parts(ptr, 3) };
+        assert_eq!(
+            unsafe { CStr::from_ptr(rows[0].name) }.to_str().unwrap(),
+            "blk.0.attn_q.weight"
+        );
+        assert_eq!(rows[0].type_, sys::ggml_type::from(GgmlType::Q4K));
+        assert_eq!(rows[0].dkl, 0.25);
+        assert_eq!(
+            unsafe { CStr::from_ptr(rows[1].name) }.to_str().unwrap(),
+            "blk.1.ffn_up.weight"
+        );
+        assert_eq!(rows[1].type_, sys::ggml_type::from(GgmlType::Q6K));
+        assert_eq!(rows[1].dkl, 0.5);
+        assert!(
+            rows[2].name.is_null(),
+            "the list ends with a null-name entry"
+        );
+    }
+
+    /// "Empty list passed as absent"
+    #[test]
+    fn empty_dkl_probe_list_is_passed_as_absent() {
+        let params = QuantizeParams::default();
+        assert!(RawQuantizeParams::new(&params)
+            .as_raw()
+            .dkl_probes
+            .is_null());
+        let params = params.with_dkl_probes(Vec::new());
+        assert!(RawQuantizeParams::new(&params)
+            .as_raw()
+            .dkl_probes
+            .is_null());
+    }
+
+    /// "Name with NUL"
+    #[test]
+    fn dkl_probe_name_with_nul_is_rejected() {
+        let result = DklProbe::new("blk.0\0.weight", GgmlType::Q4K, 0.1);
+        assert!(matches!(result, Err(QuantizeError::NulError(_))));
+    }
+
+    /// "Repeated row"
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn repeated_dkl_probe_row_fails() {
+        let input = model_for_quantize();
+        let output =
+            std::env::temp_dir().join(format!("llama-cpp-2-dkl-{}.gguf", std::process::id()));
+        let _ = std::fs::remove_file(&output);
+        let row = || DklProbe::new("blk.0.attn_q.weight", GgmlType::Q4K, 0.25).unwrap();
+        let params = QuantizeParams::default()
+            .with_ftype(LlamaFtype::MostlyQ4KM)
+            .with_allow_requantize(true)
+            .with_target_bpw(4.5)
+            .with_dry_run(true)
+            .with_dkl_probes([row(), row()]);
         assert_eq!(
             model_quantize(&input, &output, &params),
             Err(QuantizeError::Failed)
