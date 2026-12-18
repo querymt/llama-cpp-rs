@@ -1,11 +1,14 @@
 //! Safe wrapper around `llama_context`.
 
 use std::cell::Cell;
+use std::ffi::c_void;
 use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::num::NonZeroI32;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::Mutex;
 
 use crate::llama_batch::LlamaBatch;
 use crate::model::{LlamaLoraAdapter, LlamaModel};
@@ -41,9 +44,33 @@ pub struct LlamaContext<'a> {
     /// call, and freed in `Drop` before the context itself (the batch refers to the context's
     /// memory).
     batch_ext: Option<NonNull<llama_cpp_sys_2::llama_batch_ext>>,
+    /// The closure registered with `llama_set_abort_callback`. llama.cpp holds a pointer to
+    /// it, so it is boxed (stable address) and kept until it is replaced or the context is
+    /// freed. `Drop` frees the context before the fields are dropped.
+    abort_callback: Option<Box<Mutex<Box<AbortFn>>>>,
     /// How many native batches this context created (tests only).
     #[cfg(test)]
     batch_ext_creations: usize,
+}
+
+/// The closure type of [`LlamaContext::set_abort_callback`].
+type AbortFn = dyn FnMut() -> bool + Send;
+
+/// Called by llama.cpp (possibly from a backend worker thread) to poll for an abort request.
+///
+/// A panic in the user closure, or a lock poisoned by an earlier panic, counts as an abort
+/// request: unwinding must not cross the FFI boundary.
+///
+/// # Safety
+///
+/// `data` must point to a live `Mutex<Box<AbortFn>>`.
+unsafe extern "C" fn context_abort_trampoline(data: *mut c_void) -> bool {
+    // SAFETY: guaranteed by the caller, see `LlamaContext::set_abort_callback`.
+    let callback = unsafe { &*data.cast::<Mutex<Box<AbortFn>>>() };
+    let Ok(mut guard) = callback.lock() else {
+        return true;
+    };
+    catch_unwind(AssertUnwindSafe(|| (*guard)())).unwrap_or(true)
 }
 
 /// Which processing entry point a batch is submitted to.
@@ -101,6 +128,7 @@ impl<'model> LlamaContext<'model> {
             model: PhantomData,
             data: PhantomData,
             batch_ext: None,
+            abort_callback: None,
             #[cfg(test)]
             batch_ext_creations: 0,
         }
@@ -116,6 +144,7 @@ impl<'model> LlamaContext<'model> {
             model: PhantomData,
             data: PhantomData,
             batch_ext: None,
+            abort_callback: None,
             #[cfg(test)]
             batch_ext_creations: 0,
         }
@@ -142,6 +171,83 @@ impl<'model> LlamaContext<'model> {
     #[must_use]
     pub fn n_ctx(&self) -> u32 {
         unsafe { llama_cpp_sys_2::llama_n_ctx(self.context.as_ptr()) }
+    }
+
+    /// The number of positions one sequence can hold (`llama_n_ctx_seq`).
+    ///
+    /// With a unified KV cache this equals [`Self::n_ctx`]; otherwise the context is split
+    /// evenly among [`Self::n_seq_max`] sequences. llama.cpp may also cap it at the model's
+    /// training context, so it can be smaller than what was requested.
+    #[must_use]
+    pub fn n_ctx_seq(&self) -> u32 {
+        unsafe { llama_cpp_sys_2::llama_n_ctx_seq(self.context.as_ptr()) }
+    }
+
+    /// The maximum number of distinct sequences the context holds (`llama_n_seq_max`), as
+    /// the context was created (llama.cpp may adjust the requested value).
+    #[must_use]
+    pub fn n_seq_max(&self) -> u32 {
+        unsafe { llama_cpp_sys_2::llama_n_seq_max(self.context.as_ptr()) }
+    }
+
+    /// The number of recurrent-state snapshots kept per sequence for rollback
+    /// (`llama_n_rs_seq`), as the context was created. 0 means no rollback.
+    ///
+    /// llama.cpp derives the value for some context types (for example the draft context of
+    /// MTP speculative decoding), so it can differ from
+    /// [`LlamaContextParams::n_rs_seq`](crate::context::params::LlamaContextParams::n_rs_seq).
+    #[must_use]
+    pub fn n_rs_seq(&self) -> u32 {
+        unsafe { llama_cpp_sys_2::llama_n_rs_seq(self.context.as_ptr()) }
+    }
+
+    /// Registers `callback`, which llama.cpp polls while it computes a batch. When it returns
+    /// `true`, [`decode`](Self::decode) returns [`DecodeError::Aborted`] (and
+    /// [`encode`](Self::encode) [`EncodeError::Aborted`]).
+    ///
+    /// The ubatches processed before the abort stay in the context's memory: query the
+    /// sequence positions before continuing. A panic in `callback` counts as an abort request.
+    ///
+    /// llama.cpp hands the callback to the backends that support it. In the vendored release
+    /// these are the CPU and Metal backends; on other backends (CUDA, Vulkan, ...) the request
+    /// is only seen between graph computations, if at all, so poll your own flag between
+    /// batches as well.
+    ///
+    /// The callback may be called from a backend worker thread, hence `Send`. It replaces any
+    /// earlier callback.
+    pub fn set_abort_callback(&mut self, callback: impl FnMut() -> bool + Send + 'static) {
+        let boxed: Box<Mutex<Box<AbortFn>>> = Box::new(Mutex::new(Box::new(callback)));
+        let data = std::ptr::from_ref::<Mutex<Box<AbortFn>>>(&boxed)
+            .cast::<c_void>()
+            .cast_mut();
+        // SAFETY: `data` points into a heap allocation that `self` keeps until the callback
+        // is replaced or cleared (after llama.cpp got the new pointer) or the context is freed.
+        unsafe {
+            llama_cpp_sys_2::llama_set_abort_callback(
+                self.context.as_mut_ptr(),
+                Some(context_abort_trampoline),
+                data,
+            );
+        }
+        self.abort_callback = Some(boxed);
+    }
+
+    /// Removes the callback set with [`Self::set_abort_callback`].
+    pub fn clear_abort_callback(&mut self) {
+        unsafe {
+            llama_cpp_sys_2::llama_set_abort_callback(
+                self.context.as_mut_ptr(),
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+        self.abort_callback = None;
+    }
+
+    /// Whether a callback set with [`Self::set_abort_callback`] is registered.
+    #[must_use]
+    pub fn has_abort_callback(&self) -> bool {
+        self.abort_callback.is_some()
     }
 
     /// Returns the context's reusable native batch, creating it on first use.
@@ -1018,5 +1124,74 @@ mod tests {
         let mut one = LlamaBatch::get_one(&a).unwrap();
         ctx.encode(&mut one).expect("encode get_one");
         assert_eq!(ctx.embeddings_seq_ith(0).unwrap().len(), n_embd);
+    }
+
+    /// The trampoline forwards the closure's answer and turns a panic into an abort request.
+    #[test]
+    fn abort_trampoline_forwards_and_catches_panics() {
+        let yes: Mutex<Box<AbortFn>> = Mutex::new(Box::new(|| true));
+        let no: Mutex<Box<AbortFn>> = Mutex::new(Box::new(|| false));
+        let boom: Mutex<Box<AbortFn>> = Mutex::new(Box::new(|| panic!("callback panics")));
+        let call = |m: &Mutex<Box<AbortFn>>| unsafe {
+            context_abort_trampoline(std::ptr::from_ref(m).cast::<c_void>().cast_mut())
+        };
+        assert!(call(&yes));
+        assert!(!call(&no));
+        assert!(call(&boom));
+        // The panic poisoned the lock: later polls keep asking to abort.
+        assert!(call(&boom));
+    }
+
+    /// The getters report what the context was created with.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn sequence_getters_match_parameters() {
+        let model = model();
+        let ctx = ctx_with(&model, 2, 64);
+        assert_eq!(ctx.n_seq_max(), 2);
+        // Unified cache: one sequence can use the whole context.
+        assert_eq!(ctx.n_ctx_seq(), ctx.n_ctx());
+        assert_eq!(ctx.n_rs_seq(), params(2, 64).n_rs_seq());
+
+        let split = model
+            .new_context(test_env::backend(), params(2, 64).with_kv_unified(false))
+            .expect("context");
+        assert!(split.n_ctx_seq() <= split.n_ctx());
+    }
+
+    /// A callback that asks to stop makes `decode` return `Aborted`; clearing it lets the
+    /// next decode run. Only meaningful on a backend that polls the callback (CPU, Metal).
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn abort_callback_stops_decode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let model = model();
+        let mut ctx = ctx_with(&model, 1, 64);
+        let t = toks(&model, 4);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&polls);
+        ctx.set_abort_callback(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(ctx.has_abort_callback());
+
+        let mut batch = LlamaBatch::new(8, 1);
+        batch.add_sequence(&t, 0, false).unwrap();
+        let result = ctx.decode(&mut batch);
+        if polls.load(Ordering::Relaxed) > 0 {
+            assert_eq!(result, Err(DecodeError::Aborted));
+        } else {
+            println!("the backend did not poll the abort callback: {result:?}");
+        }
+
+        ctx.clear_abort_callback();
+        assert!(!ctx.has_abort_callback());
+        ctx.clear_kv_cache();
+        ctx.decode(&mut batch)
+            .expect("decode after clearing the callback");
+        assert_eq!(ctx.kv_cache_seq_pos_max(0), 3);
     }
 }

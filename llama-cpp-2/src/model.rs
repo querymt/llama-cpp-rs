@@ -199,9 +199,46 @@ impl LlamaModel {
     /// llama.cpp actually extracts embeddings at — `n_embd` and `n_embd_out`
     /// diverge when `{arch}.embedding_length_out` is present (deepstack models
     /// like qwen3vl). Returns a `c_int` for maximum compatibility.
+    ///
+    /// This is not the width of the hidden state that an MTP/NextN head reads; use
+    /// [`Self::n_embd_nextn`] for that. Since llama.cpp `b13465` the two differ for
+    /// hyper-connection models (qwen4exp, deepseek4), where `n_embd_out` is `n_embd`.
     #[must_use]
     pub fn n_embd_out(&self) -> c_int {
         unsafe { llama_cpp_sys_2::llama_model_n_embd_out(self.model.as_ptr()) }
+    }
+
+    /// Row width of the hidden state that an MTP/NextN head reads (`n_embd_nextn`), the
+    /// rows of `llama_get_embeddings_nextn`.
+    ///
+    /// It equals [`Self::n_embd_out`] unless the model passes more than its output to the
+    /// head: hyper-connection models (qwen4exp, deepseek4) pass all residual streams, so the
+    /// width is a multiple of `n_embd`. An MTP draft model and its target must agree on it.
+    #[must_use]
+    pub fn n_embd_nextn(&self) -> c_int {
+        unsafe { llama_cpp_sys_2::llama_model_n_embd_nextn(self.model.as_ptr()) }
+    }
+
+    /// The number of MTP/NextN prediction layers (`n_layer_nextn`, the
+    /// `{arch}.nextn_predict_layers` metadata). 0 for a model without an MTP head.
+    ///
+    /// The value comes from the metadata, so it is the same whether or not the MTP layers
+    /// were loaded ([`LlamaModelParams::with_load_mtp`](crate::model::params::LlamaModelParams::with_load_mtp)).
+    #[must_use]
+    pub fn n_layer_nextn(&self) -> u32 {
+        u32::try_from(unsafe { llama_cpp_sys_2::llama_model_n_layer_nextn(self.model.as_ptr()) })
+            .unwrap_or(0)
+    }
+
+    /// The number of experts of a mixture-of-experts model (`n_expert`). 0 for a dense model.
+    ///
+    /// llama.cpp reads this through its `src/llama-ext.h` staging header, which may change
+    /// between releases.
+    #[cfg(feature = "common")]
+    #[must_use]
+    pub fn n_expert(&self) -> u32 {
+        u32::try_from(unsafe { llama_cpp_sys_2::llama_rs_model_n_expert(self.model.as_ptr()) })
+            .unwrap_or(0)
     }
 
     /// The model's classification output width (`n_cls_out`, default 1) — the
@@ -966,5 +1003,64 @@ mod tests {
     fn lazy_size_bounded_by_model_size() {
         let model = test_env::load_model(&test_env::model_path());
         assert!(model.lazy_size() <= model.size());
+    }
+
+    /// A model without an MTP head: no `NextN` layers, and the `NextN` width falls back to
+    /// the output width.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL"]
+    fn nextn_width_without_mtp_head() {
+        let model = test_env::load_model(&test_env::model_path());
+        assert_eq!(model.n_layer_nextn(), 0);
+        assert_eq!(model.n_embd_nextn(), model.n_embd_out());
+    }
+
+    /// A model with an MTP head reports its `NextN` layers whether or not they are loaded,
+    /// and a `NextN` width that is a whole multiple of `n_embd`.
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MTP_MODEL"]
+    fn nextn_layers_and_width_with_mtp_head() {
+        use crate::model::params::LlamaModelParams;
+        let path = test_env::mtp_model_path();
+        let without = test_env::load_model(&path);
+        let with = LlamaModel::load_from_file(
+            test_env::backend(),
+            &path,
+            &LlamaModelParams::default().with_load_mtp(true),
+        )
+        .expect("model loads with MTP layers");
+        assert!(with.n_layer_nextn() > 0);
+        assert_eq!(with.n_layer_nextn(), without.n_layer_nextn());
+        let n_embd = with.n_embd();
+        assert!(with.n_embd_nextn() >= n_embd);
+        assert_eq!(with.n_embd_nextn() % n_embd, 0);
+    }
+
+    /// `n_expert` is 0 for a dense model.
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MODEL (a dense model)"]
+    fn n_expert_dense_model() {
+        let model = test_env::load_model(&test_env::model_path());
+        assert_eq!(model.n_expert(), 0);
+    }
+
+    /// `n_expert` matches the `{arch}.expert_count` metadata of a mixture-of-experts model.
+    #[cfg(feature = "common")]
+    #[test]
+    #[ignore = "needs LLAMA_TEST_MOE_MODEL"]
+    fn n_expert_matches_metadata() {
+        let model = test_env::load_model(&test_env::moe_model_path());
+        let arch = model
+            .meta_val_str("general.architecture")
+            .expect("architecture");
+        let count: u32 = model
+            .meta_val_str(&format!("{arch}.expert_count"))
+            .expect("expert_count")
+            .trim()
+            .parse()
+            .expect("number");
+        assert!(count > 0);
+        assert_eq!(model.n_expert(), count);
     }
 }

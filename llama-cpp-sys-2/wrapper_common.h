@@ -157,6 +157,10 @@ uint64_t llama_rs_state_seq_compat_id(const struct llama_context * ctx);
 // (llama_model_lazy_size in src/llama-ext.h). 0 when `model` is NULL or on an exception.
 uint64_t llama_rs_model_lazy_size(const struct llama_model * model);
 
+// Number of experts of a mixture-of-experts `model` (llama_model_n_expert in src/llama-ext.h).
+// 0 for a dense model, when `model` is NULL or on an exception.
+int32_t llama_rs_model_n_expert(const struct llama_model * model);
+
 struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
     struct llama_context * ctx_tgt,
     struct llama_context * ctx_dft,

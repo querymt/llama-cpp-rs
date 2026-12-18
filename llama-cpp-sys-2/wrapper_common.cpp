@@ -433,6 +433,17 @@ extern "C" uint64_t llama_rs_model_lazy_size(const struct llama_model * model) {
     }
 }
 
+extern "C" int32_t llama_rs_model_n_expert(const struct llama_model * model) {
+    if (!model) {
+        return 0;
+    }
+    try {
+        return llama_model_n_expert(model);
+    } catch (...) {
+        return 0;
+    }
+}
+
 struct llama_rs_mtp_speculative {
     common_params_speculative params;
     common_speculative * spec = nullptr;

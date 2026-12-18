@@ -212,6 +212,11 @@ pub enum DecodeError {
     /// The batch was rejected before it was submitted; the context is unchanged.
     #[error("Decode Error: invalid batch: {0}")]
     InvalidBatch(InvalidBatchReason),
+    /// The abort callback (see [`LlamaContext::set_abort_callback`](crate::context::LlamaContext::set_abort_callback))
+    /// asked to stop. The ubatches processed before the abort stay in the context's memory;
+    /// query `kv_cache_seq_pos_max` to find where the sequence ends.
+    #[error("Decode Error 2: aborted")]
+    Aborted,
     /// An unknown error occurred.
     #[error("Decode Error {0}: unknown")]
     Unknown(c_int),
@@ -230,6 +235,10 @@ pub enum EncodeError {
     /// The batch was rejected before it was submitted; the context is unchanged.
     #[error("Encode Error: invalid batch: {0}")]
     InvalidBatch(InvalidBatchReason),
+    /// The abort callback (see [`LlamaContext::set_abort_callback`](crate::context::LlamaContext::set_abort_callback))
+    /// asked to stop.
+    #[error("Encode Error 2: aborted")]
+    Aborted,
     /// An unknown error occurred.
     #[error("Encode Error {0}: unknown")]
     Unknown(c_int),
@@ -245,6 +254,7 @@ pub enum EncodeError {
 ///         DecodeError::NoKvCacheSlot => "no slot",
 ///         DecodeError::NTokensZero => "empty",
 ///         DecodeError::InvalidBatch(_) => "invalid",
+///         DecodeError::Aborted => "aborted",
 ///         DecodeError::Unknown(_) => "unknown",
 ///     }
 /// }
@@ -300,6 +310,16 @@ mod invalid_batch_tests {
             "Encode Error: invalid batch: token at index 0 has no sequence id"
         );
     }
+
+    #[test]
+    fn code_two_is_aborted() {
+        let two = std::num::NonZeroI32::new(2).unwrap();
+        assert_eq!(DecodeError::from(two), DecodeError::Aborted);
+        assert_eq!(EncodeError::from(two), EncodeError::Aborted);
+        let other = std::num::NonZeroI32::new(-3).unwrap();
+        assert_eq!(DecodeError::from(other), DecodeError::Unknown(-3));
+        assert_eq!(EncodeError::from(other), EncodeError::Unknown(-3));
+    }
 }
 
 /// Fetching embeddings failed.
@@ -334,6 +354,7 @@ impl From<NonZeroI32> for DecodeError {
     fn from(value: NonZeroI32) -> Self {
         match value.get() {
             1 => DecodeError::NoKvCacheSlot,
+            2 => DecodeError::Aborted,
             -1 => DecodeError::NTokensZero,
             i => DecodeError::Unknown(i),
         }
@@ -345,6 +366,7 @@ impl From<NonZeroI32> for EncodeError {
     fn from(value: NonZeroI32) -> Self {
         match value.get() {
             1 => EncodeError::NoKvCacheSlot,
+            2 => EncodeError::Aborted,
             -1 => EncodeError::NTokensZero,
             i => EncodeError::Unknown(i),
         }

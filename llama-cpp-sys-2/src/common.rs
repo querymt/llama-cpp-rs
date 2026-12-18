@@ -137,6 +137,9 @@ extern "C" {
     pub fn llama_rs_model_lazy_size(model: *const llama_model) -> u64;
 }
 extern "C" {
+    pub fn llama_rs_model_n_expert(model: *const llama_model) -> i32;
+}
+extern "C" {
     pub fn llama_rs_mtp_speculative_init(
         ctx_tgt: *mut llama_context,
         ctx_dft: *mut llama_context,

@@ -527,6 +527,9 @@ extern "C" {
     pub fn llama_model_n_embd_out(model: *const llama_model) -> i32;
 }
 extern "C" {
+    pub fn llama_model_n_embd_nextn(model: *const llama_model) -> i32;
+}
+extern "C" {
     pub fn llama_model_n_layer(model: *const llama_model) -> i32;
 }
 extern "C" {
